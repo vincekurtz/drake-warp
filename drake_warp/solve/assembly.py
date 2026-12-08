@@ -32,9 +32,11 @@ from drake_warp.constraints.pairs import (
     pair_jacobian_column_spans,
 )
 from drake_warp.dynamics.stage import (
+    BodySpan,
     DynamicsResult,
     dynamics_diag,
     dynamics_row_dot,
+    packed_column,
 )
 from drake_warp.solve.status import SolveStatus
 
@@ -436,8 +438,8 @@ def make_assemble_gradient_terms(Payload, dof_terms, clique_grad):
     def assemble_gradient_terms(
         active: wp.array[int],
         pairs: BodyPairSlots,
-        span_b: wp.array2d[wp.vec4i],
-        span_a: wp.array2d[wp.vec4i],
+        span_b: wp.array2d[BodySpan],
+        span_a: wp.array2d[BodySpan],
         dyn: DynamicsResult,
         dof_per_env: int,
         dt: wp.float32,
@@ -489,25 +491,31 @@ def make_assemble_gradient_terms(Payload, dof_terms, clique_grad):
         # `span_b` and `span_a` hold each slot's Jacobian spans for this step
         # (`slot_spans`); an inactive slot or anchored A has no columns.
         impulse = wp.float32(0.0)
-        for p in range(pairs.env_active_count[env]):
+        # An off-tree placeholder has no physical mass block or body support.
+        n_slots = pairs.env_active_count[env]
+        if dyn.dof_block_rows[env * dof_per_env + i] == 0:
+            n_slots = 0
+        for p in range(n_slots):
             rb = span_b[env, p]
-            if i >= rb[0] and i < rb[0] + rb[1]:
+            rank = packed_column(dyn, rb, i)
+            if rank >= 0:
                 Gamma = Gamma_BBcm_W[env, p]
-                if rb[3] < 0:
+                if rb[3] == -2:
                     impulse += Gamma[i - rb[0]]
                 else:
-                    base = rb[2] + (i - rb[0]) * rb[3]
+                    base = rb[2] + 6 * rank
                     acc = wp.float32(0.0)
                     for r in range(6):
                         acc += body_jac[base + r] * Gamma[r]
                     impulse += acc
             ra = span_a[env, p]
-            if i >= ra[0] and i < ra[0] + ra[1]:
+            rank = packed_column(dyn, ra, i)
+            if rank >= 0:
                 Gs = minus_Gamma_AAcm_W[env, p]
-                if ra[3] < 0:
+                if ra[3] == -2:
                     impulse -= Gs[i - ra[0]]
                 else:
-                    base = ra[2] + (i - ra[0]) * ra[3]
+                    base = ra[2] + 6 * rank
                     acc = wp.float32(0.0)
                     for r in range(6):
                         acc += body_jac[base + r] * Gs[r]
@@ -758,8 +766,8 @@ def make_tiled_hessian_assembly(
     def hessian_assemble_tiled(
         active: wp.array[int],
         pairs: BodyPairSlots,
-        span_b: wp.array2d[wp.vec4i],
-        span_a: wp.array2d[wp.vec4i],
+        span_b: wp.array2d[BodySpan],
+        span_a: wp.array2d[BodySpan],
         dyn: DynamicsResult,
         dense_dofs: wp.array[int],
         dof_dense: wp.array[int],
@@ -819,7 +827,7 @@ def make_tiled_hessian_assembly(
                     pairs,
                     span_b,
                     span_a,
-                    dyn.body_jacobian,
+                    dyn,
                 )
                 xv = wp.spatial_top(X) * live
                 xw = wp.spatial_bottom(X) * live
@@ -860,9 +868,13 @@ def make_blocked_hessian_products(
 
     One block per (environment, `tile` x `tile` block of the dense solve
     space) on or above the block diagonal, so an n x n product never has to
-    fit in one block's shared memory. Each block stages `k_block` rows of
-    J_s (its row range of columns) and of G_s J_s (its column range) in
-    shared memory, formed from the slot Jacobian spans as in
+    fit in one block's shared memory. A slot contributes to block (bi, bj)
+    only if its bodies are moved by a DOF of the row range and by a DOF of
+    the column range (`packed_column`), so each block first compacts
+    the active slots, one window of `block_threads` at a time, to those
+    that touch it. It then stages `k_block` rows of J_s (its row range of
+    columns) and of G_s J_s (its column range) for the kept slots in shared
+    memory, formed from the slot Jacobian spans as in
     `make_tiled_hessian_block`, and accumulates them with `wp.tile_matmul`.
 
     Args:
@@ -880,13 +892,42 @@ def make_blocked_hessian_products(
     slots_per_block = k_block // 6
     fill_slots = slots_per_block * tile
     fill_trips = (fill_slots + block_threads - 1) // block_threads
+    window = block_threads
+    # The compacted list plus one dump entry for the slots left out.
+    list_size = window + 1
+
+    @wp.func
+    def touches(
+        env: int,
+        p: int,
+        lo: int,
+        hi: int,
+        pairs: BodyPairSlots,
+        span_b: wp.array2d[BodySpan],
+        span_a: wp.array2d[BodySpan],
+        dyn: DynamicsResult,
+        dense_dofs: wp.array[int],
+    ) -> bool:
+        # Whether a dense DOF in [lo, hi) moves either body of slot p.
+        rb = span_b[env, p]
+        ra = span_a[env, p]
+        hit = bool(False)
+        for c in range(lo, hi):
+            col = dense_dofs[c]
+            if (
+                packed_column(dyn, rb, col) >= 0
+                or packed_column(dyn, ra, col) >= 0
+            ):
+                hit = True
+                break
+        return hit
 
     @wp.kernel(module="unique")
     def hessian_products_blocked(
         active: wp.array[int],
         pairs: BodyPairSlots,
-        span_b: wp.array2d[wp.vec4i],
-        span_a: wp.array2d[wp.vec4i],
+        span_b: wp.array2d[BodySpan],
+        span_a: wp.array2d[BodySpan],
         dyn: DynamicsResult,
         dense_dofs: wp.array[int],
         G_ww: wp.array2d[wp.mat33],
@@ -914,69 +955,108 @@ def make_blocked_hessian_products(
         j0 = bj * tile
 
         n_active = pairs.env_active_count[env]
+        i_hi = wp.min(i0 + tile, n)
+        j_hi = wp.min(j0 + tile, n)
         acc = wp.tile_zeros((tile, tile), dtype=dtype)
-        # Block-uniform trip count: `n_active` is per environment. Every lane
-        # stores into the staging tiles on every trip; see
+        # Block-uniform trip counts: `n_active` is per environment and
+        # `kept` a block reduction. Every lane reaches every tile operation
+        # and stores into the staging tiles on every trip; see
         # `make_tiled_hessian_block`.
-        for p0 in range(0, n_active, slots_per_block):
-            Jk = wp.tile_zeros((k_block, tile), dtype=dtype, storage="shared")
-            Gk = wp.tile_zeros((k_block, tile), dtype=dtype, storage="shared")
-            for trip in range(fill_trips):
-                idx = lane + trip * block_threads
-                if idx >= fill_slots:
-                    idx = fill_slots - 1
-                pp = idx / tile
-                c = idx - pp * tile
-                p = p0 + pp
-                live = wp.float32(1.0)
-                if p >= n_active:
-                    p = n_active - 1
-                    live = wp.float32(0.0)
-                # Columns past n are clamped for the read and multiplied out.
-                ci = i0 + c
-                live_i = live
-                if ci >= n:
-                    ci = n - 1
-                    live_i = wp.float32(0.0)
-                cj = j0 + c
-                live_j = live
-                if cj >= n:
-                    cj = n - 1
-                    live_j = wp.float32(0.0)
-                Xi = pair_jacobian_column_spans(
-                    env,
-                    p,
-                    dense_dofs[ci],
-                    pairs,
-                    span_b,
-                    span_a,
-                    dyn.body_jacobian,
+        for w0 in range(0, n_active, window):
+            q = w0 + lane
+            # Kept if a DOF of the row range and one of the column range move
+            # the slot's bodies. Warp does not short-circuit `and`, so the
+            # tests are sequenced to keep reads inside the active slots.
+            flag = int(0)
+            if q < n_active:
+                hit = touches(
+                    env, q, i0, i_hi, pairs, span_b, span_a, dyn, dense_dofs
                 )
-                Xj = Xi
-                if cj != ci:
-                    Xj = pair_jacobian_column_spans(
+                if hit and bi != bj:
+                    hit = touches(
+                        env, q, j0, j_hi, pairs, span_b, span_a, dyn, dense_dofs
+                    )
+                if hit:
+                    flag = 1
+            flags = wp.tile(flag)
+            where = wp.untile(wp.tile_scan_exclusive(flags))
+            kept = wp.tile_sum(flags)[0]
+            kept_slots = wp.tile_zeros(
+                (list_size,), dtype=int, storage="shared"
+            )
+            _block_barrier()
+            # Every lane stores: a conditional store into the shared list
+            # lost entries on CUDA (Warp 1.20), so a left-out slot writes
+            # the dump entry past the list instead.
+            dst = int(window)
+            if flag != 0:
+                dst = where
+            kept_slots[dst] = q
+            _block_barrier()
+            for p0 in range(0, kept, slots_per_block):
+                Jk = wp.tile_zeros(
+                    (k_block, tile), dtype=dtype, storage="shared"
+                )
+                Gk = wp.tile_zeros(
+                    (k_block, tile), dtype=dtype, storage="shared"
+                )
+                for trip in range(fill_trips):
+                    idx = lane + trip * block_threads
+                    if idx >= fill_slots:
+                        idx = fill_slots - 1
+                    pp = idx / tile
+                    c = idx - pp * tile
+                    kk = p0 + pp
+                    live = wp.float32(1.0)
+                    if kk >= kept:
+                        kk = kept - 1
+                        live = wp.float32(0.0)
+                    p = kept_slots[kk]
+                    # Columns past n are clamped for the read and zeroed.
+                    ci = i0 + c
+                    live_i = live
+                    if ci >= n:
+                        ci = n - 1
+                        live_i = wp.float32(0.0)
+                    cj = j0 + c
+                    live_j = live
+                    if cj >= n:
+                        cj = n - 1
+                        live_j = wp.float32(0.0)
+                    Xi = pair_jacobian_column_spans(
                         env,
                         p,
-                        dense_dofs[cj],
+                        dense_dofs[ci],
                         pairs,
                         span_b,
                         span_a,
-                        dyn.body_jacobian,
+                        dyn,
                     )
-                iv = wp.spatial_top(Xi) * live_i
-                iw = wp.spatial_bottom(Xi) * live_i
-                xv = wp.spatial_top(Xj) * live_j
-                xw = wp.spatial_bottom(Xj) * live_j
-                Gwv = G_wv[env, p]
-                gw = G_ww[env, p] * xw + Gwv * xv
-                gv = wp.transpose(Gwv) * xw + G_vv[env, p] * xv
-                r0 = 6 * pp
-                for k in range(3):
-                    Jk[r0 + k, c] = iv[k]
-                    Jk[r0 + 3 + k, c] = iw[k]
-                    Gk[r0 + k, c] = gv[k]
-                    Gk[r0 + 3 + k, c] = gw[k]
-            wp.tile_matmul(wp.tile_transpose(Jk), Gk, acc)
+                    Xj = Xi
+                    if cj != ci:
+                        Xj = pair_jacobian_column_spans(
+                            env,
+                            p,
+                            dense_dofs[cj],
+                            pairs,
+                            span_b,
+                            span_a,
+                            dyn,
+                        )
+                    iv = wp.spatial_top(Xi) * live_i
+                    iw = wp.spatial_bottom(Xi) * live_i
+                    xv = wp.spatial_top(Xj) * live_j
+                    xw = wp.spatial_bottom(Xj) * live_j
+                    Gwv = G_wv[env, p]
+                    gw = G_ww[env, p] * xw + Gwv * xv
+                    gv = wp.transpose(Gwv) * xw + G_vv[env, p] * xv
+                    r0 = 6 * pp
+                    for k in range(3):
+                        Jk[r0 + k, c] = iv[k]
+                        Jk[r0 + 3 + k, c] = iw[k]
+                        Gk[r0 + k, c] = gv[k]
+                        Gk[r0 + 3 + k, c] = gw[k]
+                wp.tile_matmul(wp.tile_transpose(Jk), Gk, acc)
         wp.tile_store(jgj[env], acc, offset=(i0, j0))
 
     return hessian_products_blocked, num_blocks

@@ -5,7 +5,7 @@
 """Construction-time topology analysis for `FreeMotion`.
 
 Derives, once per solver, the trimmed tree (loop closures removed), the J
-and M layouts, per-level joint lists for the sweeps, Jacobian support masks,
+and M layouts, per-level joint lists for the sweeps, Jacobian column maps,
 CRB subtree lists, and DOF maps. Changing the model structure requires a new
 `SolverDrake`.
 """
@@ -82,28 +82,19 @@ class FreeMotionTopologyMixin:
             dof_off_tree, dtype=wp.float32, device=model.device
         )
 
-    # `J`/`M` offset bookkeeping adapted from
+    # Mass-block offset bookkeeping adapted from
     # `SolverFeatherstone._compute_articulation_indices`.
     def _compute_articulation_indices(self, model) -> None:
-        """Lay out J and M; build level lists and support masks.
-
-        DOF c supports body b if it belongs to b's joint or a tree ancestor.
-        For articulations of at most 64 joints, support is stored as a
-        bitmask over local joint indices (`joint_support_mask`).
-        """
+        """Lay out mass blocks and build the tree-level sweep order."""
         self.max_articulation_level_count = 0
         self.max_articulation_level_width = 0
         self.max_articulation_joint_count = 0
         self.max_articulation_j_cols = 0
 
-        self.J_size = 0
         self.M_size = 0
 
-        articulation_J_start = []
         articulation_M_start = []
         articulation_M_rows = []
-        articulation_J_rows = []
-        articulation_J_cols = []
         articulation_dof_start = []
         articulation_level_lists = []
 
@@ -114,29 +105,6 @@ class FreeMotionTopologyMixin:
         # `_compute_loop_closures`.
         joint_ancestor = self.joint_ancestor_np
 
-        # Articulation-local dof span supporting each joint's child body: the
-        # dofs of that joint and of its ancestors. Every other column of the
-        # body's six-row strip of `J` is structurally zero.
-        joint_support_lo = np.zeros(
-            max(int(model.joint_count), 1), dtype=np.int32
-        )
-        joint_support_count = np.zeros(
-            max(int(model.joint_count), 1), dtype=np.int32
-        )
-
-        # Support of each joint's child body as a bitmask over the
-        # articulation's local joint slots, plus the local slot each dof
-        # belongs to. Together they answer whether dof c moves body b in two
-        # loads and no tree walk. Defined only for articulations of at most
-        # 64 joints; wider ones use the ancestor-walking Jacobian kernel.
-        joint_support_mask = np.zeros(
-            max(int(model.joint_count), 1), dtype=np.uint64
-        )
-        dof_local_joint_slot = np.zeros(
-            max(int(model.joint_dof_count), 1), dtype=np.int32
-        )
-        self.support_masks_valid = True
-
         for art in range(int(model.articulation_count)):
             first_joint = int(articulation_first[art])
             joint_count = int(articulation_joints[art])
@@ -145,11 +113,8 @@ class FreeMotionTopologyMixin:
             last_dof = int(joint_qd_start[last_joint])
             dof_count = last_dof - first_dof
 
-            articulation_J_start.append(self.J_size)
             articulation_M_start.append(self.M_size)
             articulation_M_rows.append(dof_count)
-            articulation_J_rows.append(joint_count * 6)
-            articulation_J_cols.append(dof_count)
             articulation_dof_start.append(first_dof)
 
             self.max_articulation_joint_count = max(
@@ -158,28 +123,6 @@ class FreeMotionTopologyMixin:
             self.max_articulation_j_cols = max(
                 self.max_articulation_j_cols, dof_count
             )
-
-            if joint_count > 64:
-                self.support_masks_valid = False
-
-            for joint in range(first_joint, last_joint):
-                lo, hi = last_dof, first_dof - 1
-                mask = np.uint64(0)
-                walk = joint
-                while walk != -1:
-                    lo = min(lo, int(joint_qd_start[walk]))
-                    hi = max(hi, int(joint_qd_start[walk + 1]) - 1)
-                    slot = walk - first_joint
-                    if 0 <= slot < 64:
-                        mask |= np.uint64(1) << np.uint64(slot)
-                    walk = int(joint_ancestor[walk])
-                joint_support_lo[joint] = lo - first_dof
-                joint_support_count[joint] = max(hi - lo + 1, 0)
-                joint_support_mask[joint] = mask
-                for dof in range(
-                    int(joint_qd_start[joint]), int(joint_qd_start[joint + 1])
-                ):
-                    dof_local_joint_slot[dof] = joint - first_joint
 
             local_children = [[] for _ in range(joint_count)]
             local_depth = [-1] * joint_count
@@ -220,7 +163,6 @@ class FreeMotionTopologyMixin:
                     len(joints_at_level),
                 )
 
-            self.J_size += 6 * joint_count * dof_count
             self.M_size += dof_count * dof_count
 
         self.max_articulation_level_count = max(
@@ -234,37 +176,15 @@ class FreeMotionTopologyMixin:
         )
         self.max_articulation_j_cols = max(self.max_articulation_j_cols, 1)
 
-        self.articulation_J_start = wp.array(
-            articulation_J_start, dtype=wp.int32, device=model.device
-        )
         self.articulation_M_start = wp.array(
             articulation_M_start, dtype=wp.int32, device=model.device
         )
         self.articulation_M_rows = wp.array(
             articulation_M_rows, dtype=wp.int32, device=model.device
         )
-        # Rows of `J` per articulation (6 per body). Read only by
-        # `tests/test_dynamics_matrix.py` to reshape `J`.
-        self.articulation_J_rows = wp.array(
-            articulation_J_rows, dtype=wp.int32, device=model.device
-        )
-        self.articulation_J_cols = wp.array(
-            articulation_J_cols, dtype=wp.int32, device=model.device
-        )
         self.articulation_dof_start = wp.array(
             articulation_dof_start, dtype=wp.int32, device=model.device
         )
-        self.joint_support_mask = wp.array(
-            joint_support_mask, dtype=wp.uint64, device=model.device
-        )
-        self.dof_local_joint_slot = wp.array(
-            dof_local_joint_slot, dtype=wp.int32, device=model.device
-        )
-        # `intake.maps.body_dof_maps` uses these on the host to narrow each
-        # body's `J` block to its support; no kernel reads them.
-        self.joint_support_lo_np = joint_support_lo
-        self.joint_support_count_np = joint_support_count
-
         level_index = np.full(
             int(model.articulation_count)
             * self.max_articulation_level_count
@@ -283,10 +203,10 @@ class FreeMotionTopologyMixin:
         self.articulation_level_joint_index = wp.array(
             level_index, dtype=wp.int32, device=model.device
         )
-        self._build_crb_subtrees(model)
+        self._build_tree_support(model)
 
-    def _build_crb_subtrees(self, model) -> None:
-        """Build each joint's subtree as CSR lists for `crb_accumulate`.
+    def _build_tree_support(self, model) -> None:
+        """Build Jacobian supports and CRB subtrees from the same tree walk.
 
         `crb_subtree_joint[crb_subtree_start[j] : crb_subtree_start[j + 1]]`
         lists j and every tree joint below it, in ascending order.
@@ -316,6 +236,7 @@ class FreeMotionTopologyMixin:
 
         owner_flat = np.concatenate(owners)
         member_flat = np.concatenate(members)
+        self._build_jacobian_columns(model, owner_flat, member_flat)
         order = np.lexsort((member_flat, owner_flat))
         owner_flat = owner_flat[order]
         member_flat = member_flat[order]
@@ -330,6 +251,58 @@ class FreeMotionTopologyMixin:
         self.crb_subtree_joint = wp.array(
             member_flat.astype(np.int32), dtype=wp.int32, device=model.device
         )
+
+    def _build_jacobian_columns(self, model, ancestors, descendants) -> None:
+        """Pack one six-row column per (body, supporting DOF), in DOF order.
+
+        Each tree ancestor contributes all its DOFs to its descendant body.
+        Contiguous supports use direct indexing. For supports with holes,
+        bodies sharing a relative column pattern share its inverse lookup.
+        """
+        qd = model.joint_qd_start.numpy()
+        child = model.joint_child.numpy()
+        widths = qd[ancestors + 1] - qd[ancestors]
+        ends = np.cumsum(widths)
+        # Expand each ancestor's DOF interval without padding fixed joints.
+        bodies = np.repeat(child[descendants], widths)
+        dofs = np.arange(bodies.size) + np.repeat(
+            qd[ancestors] - (ends - widths), widths
+        )
+        order = np.lexsort((dofs, bodies))
+        bodies = bodies[order].astype(np.int32)
+        dofs = dofs[order].astype(np.int32)
+        counts = np.bincount(bodies, minlength=model.body_count)
+        offsets = np.zeros(model.body_count + 1, dtype=np.int32)
+        np.cumsum(counts, out=offsets[1:])
+        self.jacobian_offsets_np = offsets
+        # Constraint seating uses the enclosing interval of all ancestor joint
+        # ranges, including the endpoints of zero-width fixed joints. Keep
+        # that interval distinct from the number of stored columns.
+        first = np.full(model.body_count, model.joint_dof_count, dtype=np.int32)
+        stop = np.zeros_like(first)
+        np.minimum.at(first, child[descendants], qd[ancestors])
+        np.maximum.at(stop, child[descendants], qd[ancestors + 1])
+        widths = np.maximum(stop - first, 0)
+        self.jacobian_span_np = widths
+        self.jacobian_first_dof_np = first
+        lookup = np.full(model.body_count, -1, dtype=np.int32)
+        patterns = {}
+        ranks = []
+        for body in np.flatnonzero(widths != counts):
+            columns = dofs[offsets[body] : offsets[body + 1]] - first[body]
+            key = (widths[body], columns.tobytes())
+            if key not in patterns:
+                patterns[key] = len(ranks)
+                inverse = np.full(widths[body], -1, dtype=np.int32)
+                inverse[columns] = np.arange(columns.size)
+                ranks.extend(inverse)
+            lookup[body] = patterns[key]
+        self.jacobian_lookup = wp.array(lookup, dtype=int, device=model.device)
+        self.jacobian_ranks = wp.array(ranks, dtype=int, device=model.device)
+        self.jacobian_nnz = wp.array(counts, dtype=int, device=model.device)
+        self.jacobian_body = wp.array(bodies, dtype=int, device=model.device)
+        self.jacobian_dof = wp.array(dofs, dtype=int, device=model.device)
+        self.J_size = 6 * dofs.size
 
     def _build_dof_maps(self, model) -> None:
         """Map DOFs to joints and build the kinematic DOF mask.

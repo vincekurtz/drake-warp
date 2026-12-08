@@ -17,8 +17,7 @@ from drake_warp.dynamics.free_motion.kernels_id import (
     make_eval_rigid_tau_no_drives_tiled,
 )
 from drake_warp.dynamics.free_motion.kernels_jacobian import (
-    eval_rigid_jacobian_columns,
-    eval_rigid_jacobian_parallel,
+    eval_body_jacobian_columns,
 )
 from drake_warp.dynamics.free_motion.topology import FreeMotionTopologyMixin
 from drake_warp.intake.field_readers import body_gravity_compensation
@@ -115,48 +114,17 @@ class FreeMotion(FreeMotionTopologyMixin):
         model = self.model
         if body_active is None:
             body_active = self._all_bodies_active
-        if self.support_masks_valid:
-            wp.launch(
-                eval_rigid_jacobian_columns,
-                dim=(
-                    model.articulation_count,
-                    self.max_articulation_j_cols,
-                    self.max_articulation_joint_count,
-                ),
-                inputs=[
-                    self.tree_articulation_first,
-                    self.tree_articulation_joints,
-                    self.articulation_J_start,
-                    model.joint_child,
-                    model.joint_qd_start,
-                    self.joint_support_mask,
-                    self.dof_local_joint_slot,
-                    self.joint_S_s,
-                    self.body_q,
-                    self.model.body_com,
-                    body_active,
-                ],
-                outputs=[self.J],
-                device=model.device,
-            )
-            return
         wp.launch(
-            eval_rigid_jacobian_parallel,
-            dim=(
-                model.articulation_count,
-                self.max_articulation_joint_count,
-                6,
-            ),
+            eval_body_jacobian_columns,
+            dim=self.jacobian_dof.size,
             inputs=[
-                self.tree_articulation_first,
-                self.tree_articulation_joints,
-                self.articulation_J_start,
-                self.joint_ancestor,
+                self.jacobian_body,
+                self.jacobian_dof,
+                self.dof_joint_index,
                 model.joint_child,
-                model.joint_qd_start,
                 self.joint_S_s,
                 self.body_q,
-                self.model.body_com,
+                model.body_com,
                 body_active,
             ],
             outputs=[self.J],
@@ -199,12 +167,7 @@ class FreeMotion(FreeMotionTopologyMixin):
         # `gravcomp` is seen. `None` when the attribute is not registered.
         self.model_body_gravcomp = body_gravity_compensation(model)
 
-        # Articulation-packed COM-referenced Jacobian. Articulation a's block is
-        # `6 * joints_a` rows by `ndof_a` columns starting at
-        # `articulation_J_start[a]`, stored column major: element (r, c) sits
-        # at `+ c * 6 * joints_a + r`. Body b's six rows begin at
-        # `body_src_row_start[b]` and step by `body_col_stride[b]` per column.
-        # See `kernels_jacobian.py` for why the layout is column major.
+        # Six COM-referenced spatial components per supporting column.
         self.J = wp.zeros((self.J_size,), dtype=wp.float32, device=model.device)
         # Allocated up front so that no allocation lands inside a captured graph
         # capture.
@@ -404,7 +367,7 @@ class FreeMotion(FreeMotionTopologyMixin):
             dim=(model.articulation_count, self.max_articulation_j_cols),
             inputs=[
                 self.articulation_dof_start,
-                self.articulation_J_cols,
+                self.articulation_M_rows,
                 self.articulation_M_start,
                 self.dof_joint_index,
                 self.joint_ancestor,

@@ -51,20 +51,20 @@ class DynamicsResult:
     # `matrix.assemble_dof_diagonal`.
     dof_diagonal: wp.array[wp.float32]
 
-    # Articulation-packed body Jacobians J_B, mapping v to V_WBcm_W, with
-    # [linear; angular] rows, stored column major (see
-    # `free_motion/kernels_jacobian.py`). Each body's nonzero columns are the
-    # contiguous span of its supporting DOFs.
+    # FreeMotion owns six [linear; angular] entries per supported column,
+    # mapping v to V_WBcm_W. jacobian_dof stores its global Newton DOF.
     body_jacobian: wp.array[wp.float32]
-    # [E*B]: the constraint view of J_B. Offset of the body's first entry in
-    # `body_jacobian`, its column count, and the stride between columns.
-    # Kinematic bodies have start -1 and 0 columns, so no constraint impulse
-    # or Hessian entry reaches them.
+    jacobian_dof: wp.array[int]
+    # [E*B]: first scalar offset and enclosing DOF interval width.
+    # Kinematic bodies have an empty constraint view.
     body_src_row_start: wp.array[int]
-    # [E*B]: environment-local DOF of the body's first nonzero column.
-    body_local_dof_start: wp.array[int]
     body_cols: wp.array[int]
-    body_col_stride: wp.array[int]
+    # [E*B]: first env-local DOF of the enclosing interval.
+    body_local_dof_start: wp.array[int]
+    # [E*B]: offset into jacobian_ranks or -1 for contiguous supports.
+    # Within an interval, ranks map DOFs to packed columns (-1 for holes).
+    body_lookup: wp.array[int]
+    jacobian_ranks: wp.array[int]
     # [E*B]: sole world-rooted FREE joint index, or -1.
     body_free_joint: wp.array[int]
 
@@ -72,10 +72,10 @@ class DynamicsResult:
     joint_X_p: wp.array[wp.transform]
 
     # [E*B]: the full J_B layout, kinematic bodies included, used to form
-    # body velocities V_WBcm_W = J_B v. Same fields as the constraint view.
+    # body velocities V_WBcm_W = J_B v: first scalar offset and number
+    # of actually stored columns.
     velocity_src_row_start: wp.array[int]
-    velocity_cols: wp.array[int]
-    velocity_col_stride: wp.array[int]
+    body_nnz: wp.array[int]
 
 
 @wp.func
@@ -136,6 +136,23 @@ def dynamics_row_dot(
         for lj in range(rows):
             acc += dyn.mass_matrix[base + lj] * v[env, start + lj]
     return acc
+
+
+#: (first env-local DOF, interval width, scalar offset in body_jacobian,
+#: inverse lookup offset). Lookup -1 denotes contiguous DOFs; -2 denotes
+#: the identity Jacobian of an unrotated free root.
+BodySpan = wp.vec4i
+
+
+@wp.func
+def packed_column(dyn: DynamicsResult, span: BodySpan, col: int) -> int:
+    """Packed column rank of env-local DOF col, or -1 outside support."""
+    k = col - span[0]
+    if k < 0 or k >= span[1]:
+        return -1
+    if span[3] >= 0:
+        return dyn.jacobian_ranks[span[3] + k]
+    return k
 
 
 def _free_root_joints(model, free_motion, body_count: int, device) -> wp.array:
@@ -203,10 +220,8 @@ class Dynamics:
         self.body_src_row_start = maps.body_src_row_start
         self.body_local_dof_start = maps.body_local_dof_start
         self.body_cols = maps.body_cols
-        self.body_col_stride = maps.body_col_stride
         self.velocity_src_row_start = maps.velocity_src_row_start
         self.velocity_cols = maps.velocity_cols
-        self.velocity_col_stride = maps.velocity_col_stride
         self.max_articulations_per_env = maps.max_articulations_per_env
         self.env_articulation_ids = maps.env_articulation_ids
         self.env_articulation_count = maps.env_articulation_count
@@ -364,17 +379,25 @@ class Dynamics:
         d.dof_block_start = self.dof_block_start
         d.dof_block_rows = self.dof_block_rows
         d.dof_diagonal = self.dof_diagonal
+        d.body_lookup = self.free_motion.jacobian_lookup
+        d.jacobian_ranks = self.free_motion.jacobian_ranks
+        d.jacobian_dof = self.free_motion.jacobian_dof
         d.body_jacobian = self.free_motion.J
         d.body_src_row_start = self.body_src_row_start
         d.body_local_dof_start = self.body_local_dof_start
         d.body_cols = self.body_cols
-        d.body_col_stride = self.body_col_stride
         d.body_free_joint = self.body_free_joint
         d.joint_X_p = self.model.joint_X_p
         d.velocity_src_row_start = self.velocity_src_row_start
-        d.velocity_cols = self.velocity_cols
-        d.velocity_col_stride = self.velocity_col_stride
+        d.body_nnz = self.free_motion.jacobian_nnz
         return d
 
 
-__all__ = ["Dynamics", "DynamicsResult", "dynamics_diag", "dynamics_row_dot"]
+__all__ = [
+    "BodySpan",
+    "Dynamics",
+    "DynamicsResult",
+    "dynamics_diag",
+    "dynamics_row_dot",
+    "packed_column",
+]

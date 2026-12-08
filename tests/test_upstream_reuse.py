@@ -297,8 +297,8 @@ def test_jacobian_matches_newton_eval_jacobian(test, _device):
 
     Upstream's J satisfies `J_link @ joint_qd == state.body_qd[link]` under
     Newton's COM/world twist convention. The two differ only in storage:
-    upstream is `(art, max_links*6, max_dofs)` and zero-padded, the solver's
-    is articulation-packed and column major.
+    upstream pads to `(art, max_links*6, max_dofs)`. The solver stores
+    only the supporting columns of each body.
     """
     device = wp.get_device()
     scene = fixtures.multi_joints(device=device)
@@ -311,23 +311,13 @@ def test_jacobian_matches_newton_eval_jacobian(test, _device):
     wp.synchronize_device(device)
 
     assert upstream is not None, "newton.eval_jacobian returned no J"
-    ours_flat = free_motion.J.numpy()
-    j_start = free_motion.articulation_J_start.numpy()
-    j_cols = free_motion.articulation_M_rows.numpy()  # dofs == J columns.
-    articulation_start = model.articulation_start.numpy()
     theirs = upstream.numpy()
-
-    for art in range(int(model.articulation_count)):
-        first = int(articulation_start[art])
-        joints = int(articulation_start[art + 1]) - first
-        cols = int(j_cols[art])
-        # Column major: element (r, c) of the block is at start + c*6*joints + r.
-        block = ours_flat[
-            int(j_start[art]) : int(j_start[art]) + cols * joints * 6
-        ]
-        ours = block.reshape(cols, joints * 6).T
+    for art, ours in enumerate(
+        fixtures.dense_articulation_jacobians(free_motion)
+    ):
+        rows, cols = ours.shape
         np.testing.assert_allclose(
-            ours, theirs[art][: joints * 6, :cols], rtol=1e-5, atol=1e-6
+            ours, theirs[art][:rows, :cols], rtol=1e-5, atol=1e-6
         )
 
 

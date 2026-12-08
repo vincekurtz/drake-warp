@@ -2125,3 +2125,27 @@ def animated_base_platform(
         rigid_contact_max=rigid_contact_max,
         ground=False,
     )
+
+
+def dense_articulation_jacobians(free_motion):
+    """Unpack the solver's body Jacobians in Newton joint and DOF order."""
+    fm = free_motion
+    values = fm.J.numpy().reshape(-1, 6)
+    columns = fm.jacobian_dof.numpy()
+    offsets = fm.jacobian_offsets_np
+    child = fm.model.joint_child.numpy()
+    blocks = []
+    for first, joints, dof, width in zip(
+        fm.tree_articulation_first_np,
+        fm.tree_articulation_joints_np,
+        fm.articulation_dof_start.numpy(),
+        fm.articulation_M_rows.numpy(),
+        strict=True,
+    ):
+        block = np.zeros((joints, 6, width), dtype=np.float64)
+        for j in range(joints):
+            b = child[first + j]
+            entries = slice(offsets[b], offsets[b + 1])
+            block[j][:, columns[entries] - dof] = values[entries].T
+        blocks.append(block.reshape(6 * joints, width))
+    return blocks

@@ -155,24 +155,17 @@ def test_contacts_group_into_one_patch_per_env(test, device):
 
     The free body's Jacobian is the identity.
     """
-    patches, result, dyn = _patches_and_result(device)
+    _, result, dyn = _patches_and_result(device)
     assert result.env_pair_total.numpy().tolist() == [4, 4]
     assert result.patch_pair_count_eff.numpy().reshape(-1).tolist() == [4, 4]
     assert result.patch_pair_start.numpy().reshape(-1).tolist() == [0, 0]
     assert result.pair_patch.numpy()[:, :4].tolist() == [[0] * 4, [0] * 4]
     # A floating body's COM-referenced Jacobian is the identity, since Newton's
-    # free-joint dofs are the COM twist. J is read from free motion's packed
-    # array: body b's 6 rows start at body_src_row_start[b] and its columns are
-    # body_col_stride[b] apart (the articulation block is column major).
+    # free-joint DOFs are the COM twist.
     J = dyn.body_jacobian.numpy()
     start = dyn.body_src_row_start.numpy()
-    cols = dyn.body_cols.numpy()
-    stride = dyn.body_col_stride.numpy()
-    for body in range(patches.layout.body_count):
-        s, c, st = start[body], cols[body], stride[body]
-        block = np.stack(
-            [J[s + k * st : s + k * st + 6] for k in range(c)], axis=1
-        )
+    for s in start:
+        block = J[s : s + 36].reshape(6, 6).T
         np.testing.assert_allclose(block, np.eye(6), atol=1e-14)
 
 

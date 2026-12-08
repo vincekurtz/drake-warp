@@ -10,6 +10,7 @@ constraints' `rows()`), and B bodies in total. Float buffers are float32.
 import warp as wp
 
 from drake_warp.constraints.pairs import BodyPairPools
+from drake_warp.dynamics.stage import BodySpan
 from drake_warp.math.blocked_cholesky import single_tile_cholesky_block_dim
 from drake_warp.math.linalg import (
     make_padded_solve_kernels,
@@ -62,8 +63,8 @@ class SolveBuffersMixin:
         self.r_env = zeros((E, N))  # r = A v_n - h k   [N·s or N·m·s]
 
         # Each slot's body Jacobian spans for this step (`slot_spans`), [E, S].
-        self.span_b = wp.zeros((E, S), dtype=wp.vec4i, device=dev)
-        self.span_a = wp.zeros((E, S), dtype=wp.vec4i, device=dev)
+        self.span_b = wp.zeros((E, S), dtype=BodySpan, device=dev)
+        self.span_a = wp.zeros((E, S), dtype=BodySpan, device=dev)
 
         # Body spatial velocities at each COM, in W [m/s; rad/s].
         self.V_WBcm_W = zeros(B, dtype=sspatial)  # J_B v_k + b_B
