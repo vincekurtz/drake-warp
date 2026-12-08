@@ -8,6 +8,7 @@ import warp as wp
 from drake_warp.constraints.base import BodyPairConstraint
 from drake_warp.constraints.contact.data import ContactData
 from drake_warp.constraints.contact.kernels import (
+    eval_patch_per_slot,
     eval_patch_quantities,
     pair_trial_terms,
 )
@@ -37,6 +38,18 @@ from drake_warp.constraints.pairs import BodyPairSlots
 from drake_warp.intake.field_readers import rigid_contacts_per_world
 from drake_warp.math.arrays import zero_many
 from drake_warp.params import DrakeParams
+
+# Lanes per environment block of the per-stage patch evaluation. The kernel
+# strides by `wp.block_dim()` and sizes its tiles from it, so CPU's one-lane
+# blocks need no resolution.
+CONTACT_EVAL_THREADS = 64
+# The per-stage evaluation gives each environment a block and splits large
+# patches over it while the environments do not fill the device: at most
+# SPLIT_PATCH_ENVS_PER_SM environments per SM, or at most
+# SPLIT_PATCH_CONTACTS_PER_SM contacts of capacity, summed over environments,
+# per SM. Otherwise one thread per patch fills it.
+SPLIT_PATCH_ENVS_PER_SM = 4
+SPLIT_PATCH_CONTACTS_PER_SM = 2048
 
 wp.set_module_options({"enable_backward": False})
 
@@ -103,6 +116,20 @@ class ContactConstraint(BodyPairConstraint):
             self.max_rigid_contacts = rigid_contacts_per_world(model)
         else:
             self.max_rigid_contacts = int(config.max_rigid_contacts)
+        # Whether the per-stage evaluation splits large patches over a block
+        # per environment (`eval_patch_quantities`) rather than giving each
+        # patch one thread (`eval_patch_per_slot`); see
+        # `SPLIT_PATCH_ENVS_PER_SM`.
+        dev = wp.get_device(self.device)
+        if dev.is_cuda:
+            sms = max(int(dev.sm_count), 1)
+            self.split_patches = (
+                self.num_envs <= SPLIT_PATCH_ENVS_PER_SM * sms
+                or self.num_envs * self.max_rigid_contacts
+                <= SPLIT_PATCH_CONTACTS_PER_SM * sms
+            )
+        else:
+            self.split_patches = False
         if self.max_rigid_contacts <= 0:
             raise ValueError("max_rigid_contacts must be positive.")
         self.max_contacts = self.max_rigid_contacts * self.num_envs
@@ -623,25 +650,35 @@ class ContactConstraint(BodyPairConstraint):
             active: Per-env mask [E]; inactive envs are skipped.
             dt: Time step h [s].
         """
-        wp.launch(
-            eval_patch_quantities,
-            dim=(self.num_envs, max(self.num_slots, 1)),
-            inputs=[
-                active,
-                self.slots,
-                self.data,
-                float(dt),
-                pools.V_WBcm_W,
-                pools.cost,
-                pools.Gamma_BBcm_W,
-                pools.minus_Gamma_AAcm_W,
-                pools.G_ww,
-                pools.G_wv,
-                pools.G_vv,
-                self.pair_gamma_W,
-            ],
-            device=self.device,
-        )
+        inputs = [
+            active,
+            self.slots,
+            self.data,
+            float(dt),
+            pools.V_WBcm_W,
+            pools.cost,
+            pools.Gamma_BBcm_W,
+            pools.minus_Gamma_AAcm_W,
+            pools.G_ww,
+            pools.G_wv,
+            pools.G_vv,
+            self.pair_gamma_W,
+        ]
+        if self.split_patches:
+            wp.launch_tiled(
+                eval_patch_quantities,
+                dim=self.num_envs,
+                inputs=inputs,
+                block_dim=CONTACT_EVAL_THREADS,
+                device=self.device,
+            )
+        else:
+            wp.launch(
+                eval_patch_per_slot,
+                dim=(self.num_envs, max(self.num_slots, 1)),
+                inputs=inputs,
+                device=self.device,
+            )
 
     def make_ls_terms(self, Payload):
         """Contact's line-search `@wp.func`, striding over individual contacts.
