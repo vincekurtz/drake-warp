@@ -2,8 +2,9 @@
 
 A = M + diag(dof_diagonal), with `dof_diagonal` = armature + h·damping on
 dynamic tree DOFs, armature on kinematic DOFs, and armature + 1 on
-loop-closure dummy DOFs. M is stored as per-articulation blocks; A is
-scattered into a dense [E, N, N] array for Hessian assembly.
+loop-closure dummy DOFs. M stores one triangle of the tree pattern; A is
+scattered into a dense [E, N, N] array only on request
+(`Dynamics.dense_matrix`).
 """
 
 from __future__ import annotations
@@ -43,51 +44,14 @@ def assemble_dof_diagonal(
 @wp.kernel
 def assemble_dynamics_matrix_multi_env(
     a_env: wp.array3d[wp.float32],
-    m_flat: wp.array[wp.float32],
-    dof_diagonal: wp.array[wp.float32],
-    articulation_m_start: wp.array[int],
-    articulation_m_rows: wp.array[int],
-    env_articulation_ids: wp.array2d[int],
-    env_articulation_count: wp.array[int],
-    articulation_local_dof_start: wp.array[int],
-    max_articulations_per_env: int,
-    dof_per_env: int,
+    mass: wp.array2d[wp.float32],
+    diagonal: wp.array[wp.float32],
+    row_start: wp.array[int],
+    neighbors: wp.array[wp.vec2i],
 ):
-    """One thread per (env, i, j): `a_env[env, i, j]` = A_ij.
-
-    A_ij is the entry of the owning articulation's M block if both DOFs lie in
-    it (zero otherwise), plus `dof_diagonal` when i = j.
-    """
-    env, i, j = wp.tid()
-    out = wp.float32(0.0)
-
-    count = env_articulation_count[env]
-    count = min(count, max_articulations_per_env)
-
-    for slot in range(count):
-        art = env_articulation_ids[env, slot]
-        if art < 0:
-            continue
-        rows = articulation_m_rows[art]
-        local_dof_start = articulation_local_dof_start[art]
-        if (
-            i >= local_dof_start
-            and i < local_dof_start + rows
-            and j >= local_dof_start
-            and j < local_dof_start + rows
-        ):
-            li = i - local_dof_start
-            lj = j - local_dof_start
-            src = articulation_m_start[art] + li * rows + lj
-            out = m_flat[src]
-
-    if i == j:
-        # `dof_diagonal` is 1 on a loop closure's own dofs, which belong to no
-        # articulation and would otherwise leave a zero row and column in an
-        # SPD matrix. See `free_motion/topology.py`.
-        out = out + dof_diagonal[env * dof_per_env + i]
-
-    a_env[env, i, j] = out
-
-
-__all__ = ["assemble_dof_diagonal", "assemble_dynamics_matrix_multi_env"]
+    """Scatter each physical mass row and its A − M diagonal into zeroed A."""
+    env, i = wp.tid()
+    for k in range(row_start[i], row_start[i + 1]):
+        item = neighbors[k]
+        a_env[env, i, item[0]] = mass[env, item[1]]
+    a_env[env, i, i] = a_env[env, i, i] + diagonal[env * a_env.shape[1] + i]

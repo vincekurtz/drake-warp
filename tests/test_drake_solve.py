@@ -105,7 +105,7 @@ def test_constraint_free_env_solves_in_one_newton_iteration(test, device):
     # The answer is the direct linear solve of A v = r.
     fm = drake.free_motion
     nv = drake.dof_per_env
-    A = drake.last_dynamics_result.dynamics_matrix_env.numpy()[1]
+    A = drake.dynamics.dense_matrix().numpy()[1]
     r = fm.free_motion_joint_r.numpy().reshape(NUM_ENVS, nv)[1]
     solve_result = drake.last_solve_result
     v = solve_result.v_env.numpy()[1]

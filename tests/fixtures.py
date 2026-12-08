@@ -2127,6 +2127,13 @@ def animated_base_platform(
     )
 
 
+def _physical_dof_ranges(fm):
+    first = fm.tree_articulation_first_np
+    stop = first + fm.tree_articulation_joints_np
+    qd = fm.model.joint_qd_start.numpy()
+    return qd[first], qd[stop] - qd[first]
+
+
 def dense_articulation_jacobians(free_motion):
     """Unpack the solver's body Jacobians in Newton joint and DOF order."""
     fm = free_motion
@@ -2138,8 +2145,7 @@ def dense_articulation_jacobians(free_motion):
     for first, joints, dof, width in zip(
         fm.tree_articulation_first_np,
         fm.tree_articulation_joints_np,
-        fm.articulation_dof_start.numpy(),
-        fm.articulation_M_rows.numpy(),
+        *_physical_dof_ranges(fm),
         strict=True,
     ):
         block = np.zeros((joints, 6, width), dtype=np.float64)
@@ -2148,4 +2154,26 @@ def dense_articulation_jacobians(free_motion):
             entries = slice(offsets[b], offsets[b + 1])
             block[j][:, columns[entries] - dof] = values[entries].T
         blocks.append(block.reshape(6 * joints, width))
+    return blocks
+
+
+def dense_mass_blocks(fm):
+    """Expand each packed physical mass block in Newton DOF order."""
+    values = fm.M.numpy()
+    n = fm.model.joint_dof_count // len(values)
+    dense = np.zeros((len(values), n, n), dtype=np.float64)
+    i, j = fm.mass_pairs.numpy().T
+    dense[:, i, j] = values
+    dense[:, j, i] = values
+    blocks = []
+    for start, width in zip(
+        *_physical_dof_ranges(fm),
+        strict=True,
+    ):
+        if width == 0:
+            blocks.append(np.empty((0, 0)))
+            continue
+        env, first = divmod(int(start), n)
+        ix = slice(first, first + width)
+        blocks.append(dense[env, ix, ix])
     return blocks

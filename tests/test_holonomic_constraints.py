@@ -869,7 +869,7 @@ def _dense_hessian(device, pairs, dyn, solve):
         device=device,
     )
     wp.synchronize_device(device)
-    H = dyn.dynamics_matrix_env.numpy() + Hc.numpy()
+    H = solve.dynamics.dense_matrix().numpy() + Hc.numpy()
     for e in range(E):
         H[e] += np.diag(solve.dof_hdiag.numpy()[e])
     return H
@@ -1187,7 +1187,7 @@ def test_a_loop_closures_own_dofs_do_not_break_the_dynamics_matrix(
     assert len(loop_dofs) == 6, "a DISTANCE joint should carry six dofs"
 
     solver, state = _run(scene, 20)
-    A = solver.dynamics.a_env.numpy()
+    A = solver.dynamics.dense_matrix().numpy()
     for e in range(A.shape[0]):
         assert np.linalg.eigvalsh(A[e]).min() > 0.0
     np.testing.assert_allclose(

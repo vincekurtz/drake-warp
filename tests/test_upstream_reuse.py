@@ -279,14 +279,9 @@ def test_mass_matrix_matches_newton(test, _device):
     assert upstream is not None, (
         "newton.eval_mass_matrix returned no mass matrix"
     )
-    ours_flat = free_motion.M.numpy()
-    m_start = free_motion.articulation_M_start.numpy()
-    m_rows = free_motion.articulation_M_rows.numpy()
     theirs = upstream.numpy()
-
-    for art in range(int(model.articulation_count)):
-        n, start = int(m_rows[art]), int(m_start[art])
-        ours = ours_flat[start : start + n * n].reshape(n, n)
+    for art, ours in enumerate(fixtures.dense_mass_blocks(free_motion)):
+        n = len(ours)
         np.testing.assert_allclose(
             ours, theirs[art][:n, :n], rtol=1e-5, atol=1e-6
         )

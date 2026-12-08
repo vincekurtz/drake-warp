@@ -29,7 +29,10 @@ from drake_warp.intake.tendons import tendon_index_maps
 from drake_warp.math.arrays import copy_f32, copy_f32_where
 from drake_warp.math.blocked_cholesky import BlockCholeskySolverBatched
 from drake_warp.params import DrakeParams
-from drake_warp.solve.assembly import make_assemble_gradient_terms
+from drake_warp.solve.assembly import (
+    SolveMomentum,
+    make_assemble_gradient_terms,
+)
 from drake_warp.solve.buffers import SolveBuffersMixin
 from drake_warp.solve.kernel_table import make_drake_kernel_table
 from drake_warp.solve.sizing import default_cholesky_block_size
@@ -172,6 +175,21 @@ class DrakeConvexSolve(SolveBuffersMixin):
         self.dense_dofs = wp.array(dense_dofs, dtype=int, device=self.device)
         self.dof_dense = wp.array(dof_dense, dtype=int, device=self.device)
 
+        # Every world shares the solve-space map into one packed triangle.
+        row, col = dof_dense[self.free_motion.mass_pairs.numpy()].T
+        slots = np.arange(row.size, dtype=np.int32)
+        indices = np.full((self.dense_dof, self.dense_dof), -1, dtype=np.int32)
+        indices[row, col] = slots
+        indices[col, row] = slots
+        self.momentum = SolveMomentum()
+        self.momentum.index = wp.array(indices, dtype=int, device=self.device)
+        self.momentum.mass = self.free_motion.M
+        self.momentum.diagonal = wp.empty(
+            (self.num_envs, self.dense_dof),
+            dtype=wp.float32,
+            device=self.device,
+        )
+
         # The batched Cholesky that produces the Newton direction over the
         # dense DOFs; it pads every env to its tile.
         if block_size is None:
@@ -289,18 +307,17 @@ class DrakeConvexSolve(SolveBuffersMixin):
             device=self.device,
         )
         self._seed_kinematic_velocities()
-        if self.compact:
-            wp.launch(
-                self.k.gather_dense_matrix,
-                dim=(E, self.dense_dof, self.dense_dof),
-                inputs=[dyn.dynamics_matrix_env, self.dense_dofs, self.a_dense],
-                device=self.device,
-            )
-
         wp.launch(
             self.k.compute_scale,
             dim=(E, N),
-            inputs=[N, dyn, self.d_scale, self.a_inv_diag],
+            inputs=[
+                N,
+                dyn,
+                self.d_scale,
+                self.a_inv_diag,
+                self.dof_dense,
+                self.momentum.diagonal,
+            ],
             device=self.device,
         )
         wp.launch(
@@ -545,7 +562,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
                 dyn,
                 self.dense_dofs,
                 self.dof_dense,
-                self._a_dense(dyn),
+                self.momentum,
                 self.pool["G_ww"],
                 self.pool["G_wv"],
                 self.pool["G_vv"],
@@ -620,7 +637,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
                 inputs=[
                     self.newton_active,
                     n,
-                    self._a_dense(dyn),
+                    self.momentum.diagonal,
                     self.jgj,
                     self.hdiag_dense,
                     self.grad_dense,
@@ -636,7 +653,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
                     self.newton_active,
                     n,
                     self.dense_dofs,
-                    self._a_dense(dyn),
+                    self.momentum,
                     self.jgj,
                     self.hdiag_dense,
                     self.constraints.clique_payload,
@@ -716,10 +733,6 @@ class DrakeConvexSolve(SolveBuffersMixin):
             inputs=[self.dense_dofs, self.hessian_dense, self.hessian],
             device=self.device,
         )
-
-    def _a_dense(self, dyn):
-        """A in solve space: the gathered copy, or A itself if not compact."""
-        return self.a_dense if self.compact else dyn.dynamics_matrix_env
 
     # -- Exact line search -----------------------------------------------------
 

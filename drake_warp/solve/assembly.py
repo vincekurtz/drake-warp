@@ -48,12 +48,38 @@ def _block_barrier():
     pass
 
 
+@wp.struct
+class SolveMomentum:
+    """Read-only view of A for assembling H in solve space.
+
+    FreeMotion owns the packed M values [E, structural pairs]. The solve
+    owns the shared [n, n] index into M (-1 for a structural zero) and the
+    per-step [E, n] diagonal of A. Entries have the mixed units of M.
+    """
+
+    mass: wp.array2d[wp.float32]
+    index: wp.array2d[int]
+    diagonal: wp.array2d[wp.float32]
+
+
+@wp.func
+def momentum_entry(a: SolveMomentum, env: int, i: int, j: int) -> wp.float32:
+    if i == j:
+        return a.diagonal[env, i]
+    slot = a.index[i, j]
+    if slot >= 0:
+        return a.mass[env, slot]
+    return wp.float32(0.0)
+
+
 @wp.kernel(module="unique")
 def compute_scale(
     dof_per_env: int,
     dyn: DynamicsResult,
     d_scale: wp.array2d[wp.float32],
     a_inv_diag: wp.array2d[wp.float32],
+    dof_dense: wp.array[int],
+    solve_diagonal: wp.array2d[wp.float32],
 ):
     """One thread per (env, DOF): D = diag(A)^(-1/2) and diag(A)⁻¹.
 
@@ -65,6 +91,9 @@ def compute_scale(
     """
     env, i = wp.tid()
     aii = dynamics_diag(dyn, env, dof_per_env, i)
+    k = dof_dense[i]
+    if k >= 0:
+        solve_diagonal[env, k] = aii
     aii = max(aii, wp.float32(1.0e-20))
     di = wp.float32(1.0) / wp.sqrt(aii)
     d_scale[env, i] = di
@@ -339,22 +368,6 @@ def pack_pair_hessian_products(
 
 
 @wp.kernel(module="unique")
-def gather_dense_matrix(
-    a_env: wp.array3d[wp.float32],
-    dense_dofs: wp.array[int],
-    a_dense: wp.array3d[wp.float32],
-):
-    """One thread per (env, k, m): A in solve space.
-
-    `a_dense[env, k, m]` = A_ij with i, j = `dense_dofs[k]`,
-    `dense_dofs[m]`; A [kg or kg·m²] is read from the dense `a_env`
-    ([E, N, N]).
-    """
-    env, k, m = wp.tid()
-    a_dense[env, k, m] = a_env[env, dense_dofs[k], dense_dofs[m]]
-
-
-@wp.kernel(module="unique")
 def scatter_direction(
     active: wp.array[int],
     dyn: DynamicsResult,
@@ -493,7 +506,7 @@ def make_assemble_gradient_terms(Payload, dof_terms, clique_grad):
         impulse = wp.float32(0.0)
         # An off-tree placeholder has no physical mass block or body support.
         n_slots = pairs.env_active_count[env]
-        if dyn.dof_block_rows[env * dof_per_env + i] == 0:
+        if dyn.mass_diag[i] < 0:
             n_slots = 0
         for p in range(n_slots):
             rb = span_b[env, p]
@@ -550,8 +563,7 @@ def make_assemble_gradient_terms(Payload, dof_terms, clique_grad):
         # 3. Gradient and momentum cost.
         #   gradient      = A v - r - impulse_pairs - impulse_dof
         #   momentum cost = ½ vᵀA v - rᵀv
-        # `A v` walks the dof's articulation block only (`dynamics_row_dot`),
-        # so it costs the block width rather than N and needs no dense `A`.
+        # The momentum product visits the structural neighbors of row i.
         av = dynamics_row_dot(dyn, env, dof_per_env, i, v_env)
         ri = r_env[env, i]
         gi = av - ri - impulse - dof_imp
@@ -667,7 +679,7 @@ def make_hessian_from_products(Payload, clique_entry):
         active: wp.array[int],
         dense_dof: int,
         dense_dofs: wp.array[int],
-        a_dense: wp.array3d[wp.float32],
+        momentum: SolveMomentum,
         jgj: wp.array3d[wp.float32],
         hdiag_dense: wp.array2d[wp.float32],
         cs: Payload,
@@ -695,7 +707,7 @@ def make_hessian_from_products(Payload, clique_entry):
             return
         if active[env] == 0:
             return
-        h = a_dense[env, i, j]
+        h = momentum_entry(momentum, env, i, j)
         if i <= j:
             h += jgj[env, i, j]
         else:
@@ -771,7 +783,7 @@ def make_tiled_hessian_assembly(
         dyn: DynamicsResult,
         dense_dofs: wp.array[int],
         dof_dense: wp.array[int],
-        a_dense: wp.array3d[dtype],
+        momentum: SolveMomentum,
         G_ww: wp.array2d[wp.mat33],
         G_wv: wp.array2d[wp.mat33],
         G_vv: wp.array2d[wp.mat33],
@@ -796,7 +808,15 @@ def make_tiled_hessian_assembly(
             return
 
         n_active = pairs.env_active_count[env]
-        H = wp.tile_load(a_dense[env], shape=(n, n))
+        H = wp.tile_zeros((n, n), dtype=dtype, storage="shared")
+        for trip in range(
+            wp.static((n * n + block_threads - 1) // block_threads)
+        ):
+            # All lanes participate in each shared tile write.
+            idx = min(lane + trip * block_threads, n * n - 1)
+            i = idx // n
+            j = idx % n
+            H[i, j] = momentum_entry(momentum, env, i, j)
 
         # Block-uniform trip count: `n_active` is per environment.
         for p0 in range(0, n_active, slots_per_block):

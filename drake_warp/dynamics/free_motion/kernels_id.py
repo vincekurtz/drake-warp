@@ -54,10 +54,9 @@ wp.set_module_options({"enable_backward": False})
 
 @wp.kernel
 def assemble_free_motion_momentum_kernel(
-    articulation_M_start: wp.array[int],
-    articulation_M_rows: wp.array[int],
-    articulation_dof_start: wp.array[int],
-    M: wp.array[wp.float32],
+    row_start: wp.array[int],
+    neighbors: wp.array[wp.vec2i],
+    M: wp.array2d[wp.float32],
     armature: wp.array[wp.float32],
     drake_v0: wp.array[wp.float32],
     drake_tau: wp.array[wp.float32],
@@ -65,7 +64,7 @@ def assemble_free_motion_momentum_kernel(
     dt: wp.float32,
     drake_r: wp.array[wp.float32],
 ):
-    """One thread per (articulation, local DOF i): r_i [N·s or N·m·s].
+    """One thread per (world, local DOF i): r_i [N·s or N·m·s].
 
         r_i = Σ_j M_ij v_n,j + armature_i v_n,i + h τ_i.
 
@@ -74,16 +73,18 @@ def assemble_free_motion_momentum_kernel(
     not respond to forces, and its articulation is entirely kinematic, so
     r = A v_n there and the minimizer keeps v = v_n.
     """
-    art, i = wp.tid()
-    rows = articulation_M_rows[art]
-    if i >= rows:
-        return
-    base = articulation_M_start[art]
-    ds = articulation_dof_start[art]
+    env, i = wp.tid()
+    ds = env * (row_start.shape[0] - 1)
     gi = ds + i
+    begin = row_start[i]
+    end = row_start[i + 1]
+    if begin == end:
+        drake_r[gi] = 0.0
+        return
     acc = wp.float32(0.0)
-    for j in range(rows):
-        acc += M[base + i * rows + j] * drake_v0[ds + j]
+    for k in range(begin, end):
+        item = neighbors[k]
+        acc += M[env, item[1]] * drake_v0[ds + item[0]]
     acc += armature[gi] * drake_v0[gi]
     tau = drake_tau[gi]
     if dof_kinematic[gi] != 0:

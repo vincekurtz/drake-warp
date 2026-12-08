@@ -69,7 +69,7 @@ def make_padded_solve_kernels(dtype=wp.float32):
     def _hessian_scale_and_rhs(
         active: wp.array[int],
         active_size: int,
-        a_env: wp.array3d[dtype],
+        a_diag: wp.array2d[dtype],
         jgj: wp.array3d[dtype],
         dof_hdiag: wp.array2d[dtype],
         grad: wp.array2d[dtype],
@@ -88,7 +88,7 @@ def make_padded_solve_kernels(dtype=wp.float32):
             # A converged world's Hessian is not rewritten this iteration, so
             # its row keeps its value.
             return
-        h = a_env[env, i, i] + jgj[env, i, i] + dof_hdiag[env, i]
+        h = a_diag[env, i] + jgj[env, i, i] + dof_hdiag[env, i]
         si = _row_scale(h)
         scale[env, i] = si
         rhs[env, i, 0] = -grad[env, i] * si

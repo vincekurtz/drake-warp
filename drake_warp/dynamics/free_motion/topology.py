@@ -64,12 +64,8 @@ class FreeMotionTopologyMixin:
             self.joint_ancestor_np, dtype=wp.int32, device=model.device
         )
 
-        # A loop closure's own DOFs (three for BALL, six for DISTANCE, none for
-        # FIXED) belong to no articulation's `M` block, and nothing writes a row
-        # of `A` or `r` for them. A zero row and column would break the
-        # Cholesky factorization of `A`, so they carry a unit diagonal instead;
-        # with `r` zero there the objective over them is `1/2 v^2` and the
-        # minimizer holds `v = 0`.
+        # Loop-closing DOFs carry no physical mass or force. Their momentum
+        # row uses A_ii = 1 + armature and r_i = 0.
         dof_off_tree = np.zeros(
             max(int(model.joint_dof_count), 1), dtype=np.float32
         )
@@ -82,25 +78,16 @@ class FreeMotionTopologyMixin:
             dof_off_tree, dtype=wp.float32, device=model.device
         )
 
-    # Mass-block offset bookkeeping adapted from
-    # `SolverFeatherstone._compute_articulation_indices`.
     def _compute_articulation_indices(self, model) -> None:
-        """Lay out mass blocks and build the tree-level sweep order."""
+        """Build the tree-level sweep order."""
         self.max_articulation_level_count = 0
         self.max_articulation_level_width = 0
         self.max_articulation_joint_count = 0
-        self.max_articulation_j_cols = 0
 
-        self.M_size = 0
-
-        articulation_M_start = []
-        articulation_M_rows = []
-        articulation_dof_start = []
         articulation_level_lists = []
 
         articulation_first = self.tree_articulation_first_np
         articulation_joints = self.tree_articulation_joints_np
-        joint_qd_start = model.joint_qd_start.numpy()
         # The tree's own ancestors, not `model.joint_ancestor`; see
         # `_compute_loop_closures`.
         joint_ancestor = self.joint_ancestor_np
@@ -109,19 +96,8 @@ class FreeMotionTopologyMixin:
             first_joint = int(articulation_first[art])
             joint_count = int(articulation_joints[art])
             last_joint = first_joint + joint_count
-            first_dof = int(joint_qd_start[first_joint])
-            last_dof = int(joint_qd_start[last_joint])
-            dof_count = last_dof - first_dof
-
-            articulation_M_start.append(self.M_size)
-            articulation_M_rows.append(dof_count)
-            articulation_dof_start.append(first_dof)
-
             self.max_articulation_joint_count = max(
                 self.max_articulation_joint_count, joint_count
-            )
-            self.max_articulation_j_cols = max(
-                self.max_articulation_j_cols, dof_count
             )
 
             local_children = [[] for _ in range(joint_count)]
@@ -163,8 +139,6 @@ class FreeMotionTopologyMixin:
                     len(joints_at_level),
                 )
 
-            self.M_size += dof_count * dof_count
-
         self.max_articulation_level_count = max(
             self.max_articulation_level_count, 1
         )
@@ -173,17 +147,6 @@ class FreeMotionTopologyMixin:
         )
         self.max_articulation_joint_count = max(
             self.max_articulation_joint_count, 1
-        )
-        self.max_articulation_j_cols = max(self.max_articulation_j_cols, 1)
-
-        self.articulation_M_start = wp.array(
-            articulation_M_start, dtype=wp.int32, device=model.device
-        )
-        self.articulation_M_rows = wp.array(
-            articulation_M_rows, dtype=wp.int32, device=model.device
-        )
-        self.articulation_dof_start = wp.array(
-            articulation_dof_start, dtype=wp.int32, device=model.device
         )
         level_index = np.full(
             int(model.articulation_count)
@@ -303,6 +266,47 @@ class FreeMotionTopologyMixin:
         self.jacobian_body = wp.array(bodies, dtype=int, device=model.device)
         self.jacobian_dof = wp.array(dofs, dtype=int, device=model.device)
         self.J_size = 6 * dofs.size
+
+    def _build_mass_pattern(self, model) -> None:
+        """Build the symmetric tree pattern once for all replicated worlds.
+
+        A tree DOF couples to the DOFs of its own joint and every ancestor.
+        Keep each pair once, including every physical diagonal. For row
+        products, store both orientations in CSR, sorted by Newton DOF so
+        the floating-point summation order matches the dense product.
+        """
+        worlds = max(model.world_count, 1)
+        n = model.joint_dof_count // worlds
+        qd = model.joint_qd_start.numpy()
+        pairs = []
+        for joint in range(model.joint_count // worlds):
+            if not self.joint_is_tree_np[joint]:
+                continue
+            for i in range(qd[joint], qd[joint + 1]):
+                ancestor = joint
+                while ancestor >= 0:
+                    end = i + 1 if ancestor == joint else qd[ancestor + 1]
+                    pairs.extend((i, j) for j in range(qd[ancestor], end))
+                    ancestor = self.joint_ancestor_np[ancestor]
+        pair = np.asarray(pairs, dtype=np.int32).reshape(-1, 2)
+        self.mass_pairs = wp.array(pair, dtype=wp.vec2i, device=model.device)
+        i, j = pair.T
+        slots = np.arange(len(pair), dtype=np.int32)
+        off = i != j
+        row = np.concatenate((i, j[off]))
+        col = np.concatenate((j, i[off]))
+        entry = np.concatenate((slots, slots[off]))
+        order = np.lexsort((col, row))
+        offsets = np.zeros(n + 1, dtype=np.int32)
+        np.cumsum(np.bincount(row, minlength=n), out=offsets[1:])
+        neighbors = np.column_stack((col[order], entry[order]))
+        diag = np.full(n, -1, dtype=np.int32)
+        diag[i[~off]] = slots[~off]
+        self.mass_row_start = wp.array(offsets, dtype=int, device=model.device)
+        self.mass_neighbors = wp.array(
+            neighbors, dtype=wp.vec2i, device=model.device
+        )
+        self.mass_diag = wp.array(diag, dtype=int, device=model.device)
 
     def _build_dof_maps(self, model) -> None:
         """Map DOFs to joints and build the kinematic DOF mask.

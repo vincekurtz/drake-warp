@@ -31,8 +31,8 @@ class FreeMotion(FreeMotionTopologyMixin):
     Reads Newton `State` and `Control` directly. FREE and DISTANCE DOFs are
     [v_Bcm; ω] in the parent-anchor basis F.
 
-    Outputs (flat over all environments):
-        M: per-articulation row-major blocks of M [`M_size`].
+    Outputs:
+        M: one value per structural pair [world, packed entry].
         free_motion_joint_r: r in DOF order [`joint_dof_count`].
         J: packed body Jacobians (`kernels_jacobian.py`) [`J_size`].
         body_q, body_v_s: X_WB and V_WBcm_W at the input state.
@@ -56,6 +56,7 @@ class FreeMotion(FreeMotionTopologyMixin):
             int(self.rigid_tile_size)
         )
         self._build_dof_maps(model)
+        self._build_mass_pattern(model)
         self._allocate_buffers(model)
 
     @property
@@ -174,13 +175,17 @@ class FreeMotion(FreeMotionTopologyMixin):
         self._all_bodies_active = wp.full(
             (model.body_count,), 1, dtype=int, device=model.device
         )
-        self.M = wp.zeros((self.M_size,), dtype=wp.float32, device=model.device)
+        self.M = wp.empty(
+            (max(model.world_count, 1), self.mass_pairs.size),
+            dtype=wp.float32,
+            device=model.device,
+        )
 
         # Composite-rigid-body scratch. `crb_self_*` hold each joint's own body
         # inertia (mass, first moment, second moment) about its articulation's
-        # reference point; `crb_*` hold the subtree composites gathered from
-        # them (see `crb_accumulate`); `dof_S_ref` holds each dof's motion
-        # subspace shifted to that point.
+        # reference point. Per DOF, `dof_S_ref` holds its motion subspace
+        # at that point and `dof_force_ref` its subtree spatial momentum in W
+        # per unit of generalized velocity ([N·s; N·m·s] per m/s or rad/s).
         self.crb_self_mass = wp.zeros(
             (model.joint_count,), dtype=wp.float32, device=model.device
         )
@@ -190,14 +195,8 @@ class FreeMotion(FreeMotionTopologyMixin):
         self.crb_self_inertia = wp.zeros(
             (model.joint_count,), dtype=wp.mat33, device=model.device
         )
-        self.crb_mass = wp.zeros(
-            (model.joint_count,), dtype=wp.float32, device=model.device
-        )
-        self.crb_h = wp.zeros(
-            (model.joint_count,), dtype=wp.vec3, device=model.device
-        )
-        self.crb_inertia = wp.zeros(
-            (model.joint_count,), dtype=wp.mat33, device=model.device
+        self.dof_force_ref = wp.zeros(
+            model.joint_dof_count, dtype=wp.spatial_vector, device=model.device
         )
         self.dof_S_ref = wp.zeros(
             (model.joint_dof_count,),
@@ -323,7 +322,6 @@ class FreeMotion(FreeMotionTopologyMixin):
     ) -> None:
         """CRB pass: per-body inertias, subtree sums, then M."""
         model = self.model
-        self.M.zero_()
         if assemble_jacobian:
             self.assemble_jacobian()
 
@@ -358,24 +356,20 @@ class FreeMotion(FreeMotionTopologyMixin):
                 self.crb_self_mass,
                 self.crb_self_h,
                 self.crb_self_inertia,
+                model.joint_qd_start,
+                self.dof_S_ref,
             ],
-            outputs=[self.crb_mass, self.crb_h, self.crb_inertia],
+            outputs=[self.dof_force_ref],
             device=model.device,
         )
         wp.launch(
             crb_assemble_mass_matrix,
-            dim=(model.articulation_count, self.max_articulation_j_cols),
+            dim=self.M.shape,
             inputs=[
-                self.articulation_dof_start,
-                self.articulation_M_rows,
-                self.articulation_M_start,
-                self.dof_joint_index,
-                self.joint_ancestor,
-                model.joint_qd_start,
+                self.mass_pairs,
+                model.joint_dof_count // self.M.shape[0],
                 self.dof_S_ref,
-                self.crb_mass,
-                self.crb_h,
-                self.crb_inertia,
+                self.dof_force_ref,
             ],
             outputs=[self.M],
             device=model.device,
@@ -467,11 +461,10 @@ class FreeMotion(FreeMotionTopologyMixin):
         # Inverse-dynamics residual `r = A v0 + dt * tau` from `M` and `tau`.
         wp.launch(
             assemble_free_motion_momentum_kernel,
-            dim=(model.articulation_count, int(self.max_articulation_j_cols)),
+            dim=(self.M.shape[0], model.joint_dof_count // self.M.shape[0]),
             inputs=[
-                self.articulation_M_start,
-                self.articulation_M_rows,
-                self.articulation_dof_start,
+                self.mass_row_start,
+                self.mass_neighbors,
                 self.M,
                 self.model.joint_armature,
                 self.joint_qd_input,

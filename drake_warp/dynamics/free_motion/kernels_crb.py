@@ -114,16 +114,20 @@ def crb_accumulate(
     self_mass: wp.array[wp.float32],
     self_h: wp.array[wp.vec3],
     self_inertia: wp.array[wp.mat33],
-    crb_mass: wp.array[wp.float32],
-    crb_h: wp.array[wp.vec3],
-    crb_inertia: wp.array[wp.mat33],
+    joint_qd_start: wp.array[int],
+    dof_S_ref: wp.array[wp.spatial_vector],
+    dof_force_ref: wp.array[wp.spatial_vector],
 ):
-    """One thread per joint: (m, h, I_O) summed over its subtree.
+    """One thread per joint: sum its subtree inertia and apply it to each s_i.
 
     Gathers from the CSR subtree lists built at construction; their fixed
     order makes the sum bit-reproducible.
     """
     joint = wp.tid()
+    begin = subtree_start[joint]
+    end = subtree_start[joint + 1]
+    if begin == end or joint_qd_start[joint] == joint_qd_start[joint + 1]:
+        return
     m = wp.float32(0.0)
     h = wp.vec3(0.0, 0.0, 0.0)
     inertia = wp.mat33(
@@ -137,73 +141,38 @@ def crb_accumulate(
         wp.float32(0.0),
         wp.float32(0.0),
     )
-    for k in range(subtree_start[joint], subtree_start[joint + 1]):
+    for k in range(begin, end):
         d = subtree_joint[k]
         m += self_mass[d]
         h += self_h[d]
         inertia += self_inertia[d]
-    crb_mass[joint] = m
-    crb_h[joint] = h
-    crb_inertia[joint] = inertia
+    for i in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
+        S_i = dof_S_ref[i]
+        w = wp.spatial_bottom(S_i)
+        v = wp.spatial_top(S_i)
+        tau = inertia @ w + wp.cross(h, v)
+        force = m * v - wp.cross(h, w)
+        dof_force_ref[i] = wp.spatial_vector(force, tau)
 
 
 @wp.kernel
 def crb_assemble_mass_matrix(
-    articulation_dof_start: wp.array[wp.int32],
-    articulation_j_cols: wp.array[wp.int32],
-    articulation_m_start: wp.array[wp.int32],
-    dof_joint_index: wp.array[wp.int32],
-    joint_ancestor: wp.array[int],
-    joint_qd_start: wp.array[int],
+    pairs: wp.array[wp.vec2i],
+    dof_per_env: int,
     dof_S_ref: wp.array[wp.spatial_vector],
-    crb_mass: wp.array[wp.float32],
-    crb_h: wp.array[wp.vec3],
-    crb_inertia: wp.array[wp.mat33],
-    mass_matrix: wp.array[wp.float32],
+    dof_force_ref: wp.array[wp.spatial_vector],
+    mass_matrix: wp.array2d[wp.float32],
 ):
-    """One thread per (articulation, local DOF i): M_ij and M_ji.
+    """One thread per (world, structural pair): M_ij = s_jᵀ Iᶜ_i s_i."""
+    env, slot = wp.tid()
+    pair = pairs[slot]
+    i = env * dof_per_env + pair[0]
+    j = env * dof_per_env + pair[1]
 
-    M_ij = s_jᵀ M_O,joint(i) s_i for every DOF j of joint(i) or its tree
-    ancestors. Thread i writes pairs with ancestor DOFs and pairs within its
-    own joint with j ≤ i, so each pair is written once; entries outside this
-    pattern keep their prior zero.
-    """
-    art, i_local = wp.tid()
-    n = articulation_j_cols[art]
-    if i_local >= n:
-        return
-    dof_start = articulation_dof_start[art]
-    i = dof_start + i_local
-
-    S_i = dof_S_ref[i]
-    w_i = wp.spatial_bottom(S_i)
-    v_i = wp.spatial_top(S_i)
-
-    joint_i = dof_joint_index[i]
-    I_c = crb_inertia[joint_i]
-    h_c = crb_h[joint_i]
-    m_c = crb_mass[joint_i]
-
-    # `F = I^c S_i`, with `I^c` the 6x6 composite about the reference point.
-    tau = I_c @ w_i + wp.cross(h_c, v_i)
-    force = m_c * v_i - wp.cross(h_c, w_i)
-
-    m_start = articulation_m_start[art]
-    joint = joint_i
-    own_joint = int(1)
-    while joint >= 0:
-        d0 = joint_qd_start[joint]
-        d1 = joint_qd_start[joint + 1]
-        for d in range(d0, d1):
-            j_local = d - dof_start
-            # Pairs inside i's own joint are written by the larger index only.
-            if own_joint == 0 or j_local <= i_local:
-                S_j = dof_S_ref[d]
-                value = wp.dot(wp.spatial_bottom(S_j), tau) + wp.dot(
-                    wp.spatial_top(S_j), force
-                )
-                mass_matrix[m_start + i_local * n + j_local] = value
-                if j_local != i_local:
-                    mass_matrix[m_start + j_local * n + i_local] = value
-        own_joint = int(0)
-        joint = joint_ancestor[joint]
+    F_i = dof_force_ref[i]
+    tau = wp.spatial_bottom(F_i)
+    force = wp.spatial_top(F_i)
+    S_j = dof_S_ref[j]
+    mass_matrix[env, slot] = wp.dot(wp.spatial_bottom(S_j), tau) + wp.dot(
+        wp.spatial_top(S_j), force
+    )

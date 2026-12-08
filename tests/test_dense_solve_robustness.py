@@ -27,7 +27,7 @@ from drake_warp.constraints.dof.base import DofConstraintSet
 from drake_warp.intake.maps import Layout
 from drake_warp.math.blocked_cholesky import BlockCholeskySolverBatched
 from drake_warp.math.linalg import make_padded_solve_kernels
-from drake_warp.solve.assembly import make_hessian_from_products
+from drake_warp.solve.assembly import SolveMomentum, make_hessian_from_products
 from unittest_utils import add_function_test, get_test_devices
 
 
@@ -46,7 +46,7 @@ def _solve(device, H_list, g_list, *, rel_shift=0.0, force_fallback=False):
     """Scale, assemble, factor and unpack; return Δv per env and usable flags.
 
     `hessian_from_products` applies the Jacobi scaling as it assembles H, so the
-    dense H is passed as the momentum operator `a_env` with zero slot products
+    dense H is passed as the momentum operator with zero slot products
     and a zero `dof_hdiag`; the assembled matrix is then exactly H.
     """
     envs = len(H_list)
@@ -63,6 +63,16 @@ def _solve(device, H_list, g_list, *, rel_shift=0.0, force_fallback=False):
 
     hess = wp.array(
         np.stack(H_list).astype(np.float32), dtype=wp.float32, device=device
+    )
+    momentum = SolveMomentum()
+    momentum.mass = hess.reshape((envs, n * n))
+    momentum.index = wp.array(
+        np.arange(n * n).reshape(n, n), dtype=int, device=device
+    )
+    momentum.diagonal = wp.array(
+        np.stack([h.diagonal() for h in H_list]),
+        dtype=wp.float32,
+        device=device,
     )
     grad = wp.array(
         np.stack(g_list).astype(np.float32), dtype=wp.float32, device=device
@@ -109,7 +119,7 @@ def _solve(device, H_list, g_list, *, rel_shift=0.0, force_fallback=False):
         inputs=[
             active,
             n,
-            hess,
+            momentum.diagonal,
             no_products,
             zero_hdiag,
             grad,
@@ -125,7 +135,7 @@ def _solve(device, H_list, g_list, *, rel_shift=0.0, force_fallback=False):
             active,
             n,
             wp.array(np.arange(n), dtype=int, device=device),
-            hess,
+            momentum,
             no_products,
             zero_hdiag,
             constraints.clique_payload,

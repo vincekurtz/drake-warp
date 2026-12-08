@@ -35,18 +35,13 @@ class DynamicsResult:
     is env·N + i or env·B + b.
     """
 
-    # [E, N, N]: dense A = M + diag(dof_diagonal). Units depend on the DOF
-    # types of row and column (kg, kg·m, kg·m²).
-    dynamics_matrix_env: wp.array3d[wp.float32]
-
-    # M as flat row-major per-articulation blocks, owned by `FreeMotion`.
-    mass_matrix: wp.array[wp.float32]
-    # [E*N]: offset of each DOF row in mass_matrix; -1 for an off-tree DOF.
-    dof_m_row_start: wp.array[int]
-    # [E*N]: environment-local DOF where the owning M block starts.
-    dof_block_start: wp.array[int]
-    # [E*N]: block width; zero when no articulation owns the DOF.
-    dof_block_rows: wp.array[int]
+    # FreeMotion owns M [E, structural entries], in kg, kg·m or kg·m².
+    # The replicas share a symmetric CSR view: each (column, entry) maps
+    # a row neighbor to its value. Diagonal entry -1 denotes an off-tree DOF.
+    mass_matrix: wp.array2d[wp.float32]
+    mass_row_start: wp.array[int]
+    mass_neighbors: wp.array[wp.vec2i]
+    mass_diag: wp.array[int]
     # [E*N]: A_ii - M_ii, refreshed by compute(); see
     # `matrix.assemble_dof_diagonal`.
     dof_diagonal: wp.array[wp.float32]
@@ -106,11 +101,9 @@ def dynamics_diag(
     """A_ii = M_ii + `dof_diagonal` for environment-local DOF i."""
     g = env * dof_per_env + i
     d = dyn.dof_diagonal[g]
-    rows = dyn.dof_block_rows[g]
-    if rows > 0:
-        d += dyn.mass_matrix[
-            dyn.dof_m_row_start[g] + (i - dyn.dof_block_start[g])
-        ]
+    slot = dyn.mass_diag[i]
+    if slot >= 0:
+        d += dyn.mass_matrix[env, slot]
     return d
 
 
@@ -122,19 +115,12 @@ def dynamics_row_dot(
     i: int,
     v: wp.array2d[wp.float32],
 ) -> wp.float32:
-    """Row i of A v for one environment, in O(articulation DOFs).
-
-    A is block diagonal per articulation, so (A v)_i sums only over the M
-    block containing i, plus `dof_diagonal`·v_i.
-    """
+    """Row i of A v, accumulating structural neighbors in Newton DOF order."""
     g = env * dof_per_env + i
     acc = dyn.dof_diagonal[g] * v[env, i]
-    rows = dyn.dof_block_rows[g]
-    if rows > 0:
-        base = dyn.dof_m_row_start[g]
-        start = dyn.dof_block_start[g]
-        for lj in range(rows):
-            acc += dyn.mass_matrix[base + lj] * v[env, start + lj]
+    for k in range(dyn.mass_row_start[i], dyn.mass_row_start[i + 1]):
+        item = dyn.mass_neighbors[k]
+        acc += dyn.mass_matrix[env, item[1]] * v[env, item[0]]
     return acc
 
 
@@ -213,8 +199,7 @@ class Dynamics:
                 f"body_count={self.layout.body_count})."
             )
 
-        # Where each body's 6 x nv Jacobian block sits in the packed `J`, plus
-        # the env/articulation maps the dynamics-matrix assembly uses.
+        # Where each body's supporting columns sit in the packed J.
         maps = body_dof_maps(model, self.free_motion, self.layout)
         self._body_dof_maps = maps
         self.body_src_row_start = maps.body_src_row_start
@@ -222,32 +207,16 @@ class Dynamics:
         self.body_cols = maps.body_cols
         self.velocity_src_row_start = maps.velocity_src_row_start
         self.velocity_cols = maps.velocity_cols
-        self.max_articulations_per_env = maps.max_articulations_per_env
-        self.env_articulation_ids = maps.env_articulation_ids
-        self.env_articulation_count = maps.env_articulation_count
-        self.articulation_local_dof_start = maps.articulation_local_dof_start
 
         self.body_free_joint = _free_root_joints(
             model, self.free_motion, self.layout.body_count, self.device
         )
-
-        self.dof_m_row_start = maps.dof_m_row_start
-        self.dof_block_start = maps.dof_block_start
-        self.dof_block_rows = maps.dof_block_rows
 
         # Per-DOF diagonal of `A - M`, rewritten each step because its damping
         # term scales with dt.
         self.dof_diagonal = wp.zeros(
             (self.layout.dof_count,), dtype=wp.float32, device=self.device
         )
-        # The dense `A`, scattered from the per-articulation `M` blocks each
-        # step for the Hessian assembly.
-        self.a_env = wp.zeros(
-            (num_envs, self.layout.dof_per_env, self.layout.dof_per_env),
-            dtype=wp.float32,
-            device=self.device,
-        )
-
         # The velocity a rewritten root `joint_X_p` implies for every body of
         # its articulation (see `prescribed.py`). Every world-rooted tree
         # root is differenced, FREE roots included; the offset is zero while
@@ -270,7 +239,7 @@ class Dynamics:
         return self.free_motion.free_motion_joint_r
 
     def compute(self, state_in, control, dt: float) -> None:
-        """Compute r, M, and A at the input state; J_B is not built.
+        """Compute r, M, and diag(A - M) at the input state; J_B is not built.
 
         Also forms the input body velocities `V_WBcm_W_n`, including any
         prescribed root motion. Call `assemble_jacobian` afterwards.
@@ -308,27 +277,28 @@ class Dynamics:
             ],
             device=self.device,
         )
+
+    def dense_matrix(self) -> wp.array:
+        """Return A for this step as a new dense [E, N, N] array.
+
+        Materialized for inspection from the packed symmetric tree pattern.
+        Entries have units kg, kg·m, or kg·m² according to the DOF types.
+        """
+        E, N = self.layout.num_envs, self.layout.dof_per_env
+        a_env = wp.zeros((E, N, N), dtype=wp.float32, device=self.device)
         wp.launch(
             assemble_dynamics_matrix_multi_env,
-            dim=(
-                self.layout.num_envs,
-                self.layout.dof_per_env,
-                self.layout.dof_per_env,
-            ),
+            dim=(E, N),
             inputs=[
-                self.a_env,
+                a_env,
                 self.free_motion.M,
                 self.dof_diagonal,
-                self.free_motion.articulation_M_start,
-                self.free_motion.articulation_M_rows,
-                self.env_articulation_ids,
-                self.env_articulation_count,
-                self.articulation_local_dof_start,
-                int(self.max_articulations_per_env),
-                int(self.layout.dof_per_env),
+                self.free_motion.mass_row_start,
+                self.free_motion.mass_neighbors,
             ],
             device=self.device,
         )
+        return a_env
 
     def add_prescribed_velocity(self, body_qd: wp.array) -> None:
         """Add the prescribed root velocity to `body_qd` (V_WBcm_W) in place."""
@@ -373,11 +343,10 @@ class Dynamics:
         and a cached struct would silently keep the old buffer.
         """
         d = DynamicsResult()
-        d.dynamics_matrix_env = self.a_env
         d.mass_matrix = self.free_motion.M
-        d.dof_m_row_start = self.dof_m_row_start
-        d.dof_block_start = self.dof_block_start
-        d.dof_block_rows = self.dof_block_rows
+        d.mass_row_start = self.free_motion.mass_row_start
+        d.mass_neighbors = self.free_motion.mass_neighbors
+        d.mass_diag = self.free_motion.mass_diag
         d.dof_diagonal = self.dof_diagonal
         d.body_lookup = self.free_motion.jacobian_lookup
         d.jacobian_ranks = self.free_motion.jacobian_ranks

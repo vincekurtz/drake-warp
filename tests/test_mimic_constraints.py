@@ -290,7 +290,7 @@ def test_hessian_carries_the_coupler_block(test, device, block_size, path):
     _roll(model, solver, 1, q=[0.01, 0.03])
 
     hessian = solver.last_solve_result.hessian.numpy()[0]
-    a_env = solver.last_dynamics_result.dynamics_matrix_env.numpy()[0]
+    a_env = solver.dynamics.dense_matrix().numpy()[0]
     follower = int(solve.constraints["couplers"].data.dof_follower.numpy()[0])
     leader = int(solve.constraints["couplers"].data.dof_leader.numpy()[0])
     r_inv = float(solve.constraints["couplers"].data.Rinv.numpy()[0, 0])
@@ -387,7 +387,7 @@ def test_each_of_three_couplers_keeps_its_own_weight_in_the_hessian(
     assert len(followers) == 3 and len(set(r_inv.tolist())) == 3, r_inv
 
     hessian = solve.hessian.numpy()[0]
-    a_env = solver.last_dynamics_result.dynamics_matrix_env.numpy()[0]
+    a_env = solver.dynamics.dense_matrix().numpy()[0]
     expected = np.zeros_like(hessian)
     for k in range(3):
         jacobian = np.zeros(hessian.shape[0])

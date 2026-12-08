@@ -3,7 +3,7 @@
 J stacks the COM Jacobians J_B (v ↦ V_WBcm_W) and M_BBcm_W is body B's 6x6
 spatial inertia about Bcm, expressed in W, in [linear; angular] order
 (`body_I_s` in code). The spatial inertias are block diagonal, so the
-contraction reads `body_I_s` directly. M is dense within an articulation and
+contraction reads `body_I_s` directly. M couples DOFs on the same tree path and
 depends on q. Tests compare the contraction with NumPy and with independent
 free-body and planar two-link mechanics, including kinetic energy and offset
 COMs.
@@ -57,21 +57,19 @@ def _assemble_full_jacobian(patches):
 def _articulation_blocks(fm, model):
     """Return `(J, blockdiag(M_BBcm_W), M)` per articulation as NumPy arrays."""
     blocks = fixtures.dense_articulation_jacobians(fm)
-    M = fm.M.numpy()
+    mass_blocks = fixtures.dense_mass_blocks(fm)
     I_s = fm.body_I_s.numpy()
     # J and M are laid out over the trimmed joint range: a loop closure is
     # inside Newton's `articulation_start` range but is no tree edge and owns
     # no row of either. See `intake.tree.tree_articulation_joints`.
     art_first = fm.tree_articulation_first.numpy()
-    M_start = fm.articulation_M_start.numpy()
     joint_child = model.joint_child.numpy()
 
     out = []
     for art in range(int(model.articulation_count)):
         J_art = blocks[art]
-        rows, cols = J_art.shape
-        m0 = int(M_start[art])
-        M_art = M[m0 : m0 + cols * cols].reshape(cols, cols).astype(np.float64)
+        rows = J_art.shape[0]
+        M_art = mass_blocks[art]
         spatial_inertia_art = np.zeros((rows, rows), dtype=np.float64)
         for slot in range(rows // 6):
             body = int(joint_child[int(art_first[art]) + slot])
@@ -214,11 +212,7 @@ def _mass_matrix_at(patches, scene_state, control, q):
         patches, scene_state, None, control=control, dt=0.005
     )
     wp.synchronize_device(patches.dynamics.device)
-    return (
-        patches.dynamics.free_motion.M.numpy()[:4]
-        .reshape(2, 2)
-        .astype(np.float64)
-    )
+    return fixtures.dense_mass_blocks(patches.dynamics.free_motion)[0]
 
 
 def test_double_pendulum_mass_matrix_is_coupled(test, device):
@@ -310,7 +304,7 @@ def test_kinetic_energy_matches_joint_space_mass_matrix(test, device):
         _assemble_full_jacobian(patches)
         wp.synchronize_device(device)
 
-        M = fm.M.numpy()[:4].reshape(2, 2).astype(np.float64)
+        M = fixtures.dense_mass_blocks(fm)[0]
         qd64 = qd.astype(np.float64)
         t_joint = 0.5 * qd64 @ M @ qd64
 
@@ -379,8 +373,59 @@ def test_offset_com_free_body_jacobian_is_the_identity(test, device):
     assert np.abs(M_art[3:, 3:] - np.diag(np.diag(M_art[3:, 3:]))).max() > 1e-6
 
 
+def test_packed_mass_on_two_branching_worlds(test, device):
+    """M and A match independent dense dynamics at two distinct poses."""
+    scene = fixtures.branching_tree(depth=2, branch=2, device=device)
+    model, state = scene.newton_model, scene.newton_state
+    rng = np.random.default_rng(47)
+    q = state.joint_q.numpy()
+    revolute = model.joint_type.numpy() == newton.JointType.REVOLUTE
+    coords = model.joint_q_start.numpy()[:-1][revolute]
+    q[coords] = rng.uniform(-1, 1, len(coords))
+    state.joint_q.assign(q)
+    v = rng.uniform(-1, 1, model.joint_dof_count).astype(np.float32)
+    state.joint_qd.assign(v)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    # Take the independent rigid-body reference with zero armature, then
+    # exercise distinct live diagonal additions in both replicas.
+    model.joint_armature.zero_()
+    ref = newton.eval_mass_matrix(model, state).numpy().astype(np.float64)
+    armature = rng.uniform(0.01, 0.1, v.size).astype(np.float32)
+    damping = rng.uniform(1.0, 5.0, v.size).astype(np.float32)
+    model.joint_armature.assign(armature)
+    model.joint_damping.assign(damping)
+    patches = _compute(scene)
+    dyn = patches.dynamics
+    fm = dyn.free_motion
+    # Six root DOFs give 21 triangular entries. Each branch adds 7 + 8.
+    test.assertEqual(fm.M.shape, (2, 51))
+    np.testing.assert_allclose(
+        fixtures.dense_mass_blocks(fm), ref, atol=1e-6, rtol=1e-5
+    )
+    n = 10
+    diagonal = (armature + 0.005 * damping).reshape(2, n)
+    A = ref.copy()
+    A[:, np.arange(n), np.arange(n)] += diagonal
+    np.testing.assert_allclose(
+        dyn.dense_matrix().numpy(), A, atol=1e-6, rtol=1e-5
+    )
+    velocity = v.reshape(2, n)
+    momentum = (ref @ velocity[:, :, None])[:, :, 0]
+    momentum += armature.reshape(2, n) * velocity
+    momentum += 0.005 * fm.joint_tau.numpy().reshape(2, n)
+    np.testing.assert_allclose(
+        dyn.r.numpy().reshape(2, n), momentum, atol=1e-6, rtol=1e-5
+    )
+
+
 devices = get_test_devices()
 
+add_function_test(
+    TestDrakeDynamicsMatrix,
+    "test_packed_mass_on_two_branching_worlds",
+    test_packed_mass_on_two_branching_worlds,
+    devices=devices,
+)
 add_function_test(
     TestDrakeDynamicsMatrix,
     "test_mass_matrix_equals_Jt_blockdiag_J_free_cube",

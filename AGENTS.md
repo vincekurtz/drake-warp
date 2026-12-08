@@ -77,7 +77,8 @@ are in Newton joint/DOF order and have mixed units.
 
 Reserve the following symbols:
 
-- M: physical generalized mass, stored as per-articulation blocks.
+- M: physical generalized mass. Each articulation stores one value per
+  coupled DOF pair on a tree path. Replicated worlds share the index maps.
 - A = M + diag(armature) + h·diag(joint_damping): the momentum operator.
   Loop-closure dummy DOFs get A_ii = 1 + armature and receive no force or
   damping.

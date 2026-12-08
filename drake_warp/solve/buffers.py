@@ -184,13 +184,11 @@ class SolveBuffersMixin:
         self.hessian = zeros((E, N, N))  # H
         if self.compact:
             self.hessian_dense = zeros((E, n, n))  # H in solve space
-            self.a_dense = zeros((E, n, n))  # A in solve space, per step
             self.grad_dense = zeros((E, n))  # ∇ℓ in solve space
             self.hdiag_dense = zeros((E, n))  # `dof_hdiag` in solve space
             self.dv_dense = zeros((E, n))  # Δv in solve space
         else:
             self.hessian_dense = self.hessian
-            self.a_dense = None  # the step's A is used directly
             self.grad_dense = self.grad
             self.hdiag_dense = self.dof_hdiag
             self.dv_dense = self.dv_env

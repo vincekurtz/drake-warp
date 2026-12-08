@@ -170,7 +170,7 @@ def _dense_hessian(device, patches, dyn, solve):
         device=device,
     )
     wp.synchronize_device(device)
-    H = dyn.dynamics_matrix_env.numpy() + Hc.numpy()
+    H = solve.dynamics.dense_matrix().numpy() + Hc.numpy()
     dof_hdiag = solve.dof_hdiag.numpy()
     for e in range(E):
         H[e] += np.diag(dof_hdiag[e])

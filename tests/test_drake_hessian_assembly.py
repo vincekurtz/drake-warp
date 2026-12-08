@@ -186,7 +186,7 @@ def _assemble_tiled(solver, active, out) -> None:
             dyn,
             solve.dense_dofs,
             solve.dof_dense,
-            solve._a_dense(dyn),
+            solve.momentum,
             solve.pool["G_ww"],
             solve.pool["G_wv"],
             solve.pool["G_vv"],
@@ -265,7 +265,7 @@ def _assemble_per_entry(
         inputs=[
             active,
             n,
-            solve._a_dense(dyn),
+            solve.momentum.diagonal,
             jgj,
             solve.hdiag_dense,
             solve.grad_dense,
@@ -281,7 +281,7 @@ def _assemble_per_entry(
             active,
             n,
             solve.dense_dofs,
-            solve._a_dense(dyn),
+            solve.momentum,
             jgj,
             solve.hdiag_dense,
             solve.constraints.clique_payload,
@@ -306,9 +306,11 @@ def _reference(solver, J_pack, GJ_pack):
     """
     solve = solver.convex_solve
     dofs = solve.dense_dofs.numpy()
-    a_env = solver.last_dynamics_result.dynamics_matrix_env.numpy().astype(
-        np.float64
-    )[:, dofs][:, :, dofs]
+    a_env = (
+        solver.dynamics.dense_matrix()
+        .numpy()
+        .astype(np.float64)[:, dofs][:, :, dofs]
+    )
     n_active = solve.slots.env_active_count.numpy()
     jp = J_pack.numpy().astype(np.float64)
     gjp = GJ_pack.numpy().astype(np.float64)

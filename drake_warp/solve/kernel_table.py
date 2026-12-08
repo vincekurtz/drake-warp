@@ -29,7 +29,6 @@ class DrakeKernels:
     init_newton_state: object
     update_active_conditional: object
     pack_pair_hessian_products: object
-    gather_dense_matrix: object
     scatter_direction: object
     scatter_dense_hessian: object
     # line search
@@ -49,7 +48,6 @@ def make_drake_kernel_table() -> DrakeKernels:
         init_newton_state=_assembly.init_newton_state,
         update_active_conditional=_assembly.update_active_conditional,
         pack_pair_hessian_products=_assembly.pack_pair_hessian_products,
-        gather_dense_matrix=_assembly.gather_dense_matrix,
         scatter_direction=_assembly.scatter_direction,
         scatter_dense_hessian=_assembly.scatter_dense_hessian,
         ls_commit=_ls.ls_commit,
