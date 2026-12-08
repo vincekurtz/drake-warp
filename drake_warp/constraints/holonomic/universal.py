@@ -77,7 +77,7 @@ class UniversalData:
     #   row.                                                           [kg·m²]
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def _build_universal_rows(
     d: UniversalData,
     pairs: BodyPairSlots,
@@ -168,7 +168,7 @@ def _build_universal_rows(
     seat_slot(env, d.slot_base + k, lbB, lbA, f, pairs)
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def _eval_universal_quantities(
     active: wp.array[int],
     pairs: BodyPairSlots,

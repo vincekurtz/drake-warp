@@ -60,7 +60,7 @@ def _create_single_tile_cholesky_factor_solve_masked(n: int, dtype=wp.float32):
     already be identity; the kernel does not mask by active size.
     """
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def single_tile_cholesky_factor_solve_masked(
         A: wp.array3d[dtype],
         L: wp.array3d[dtype],
@@ -165,7 +165,7 @@ def _create_blocked_cholesky_factor_solve_kernel_batched_masked(
 
     substitute = _make_substitution(block_size, dtype, sparse=True)
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def blocked_cholesky_factor_solve_batched_masked(
         A: wp.array3d[dtype],
         L: wp.array3d[dtype],

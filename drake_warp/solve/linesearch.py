@@ -97,7 +97,7 @@ def make_ls_momentum_coeffs(block_dim: int):
     """
     T = int(block_dim)
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def ls_momentum_coeffs(
         active: wp.array[int],
         dof_per_env: int,
@@ -142,7 +142,7 @@ def make_ls_momentum_coeffs(block_dim: int):
     return ls_momentum_coeffs
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def ls_commit(
     dof_per_env: int,
     newton_active: wp.array[int],
@@ -205,7 +205,7 @@ def make_ls_solve_tiled(
         s = wp.tile_sum(t)
         return wp.tile_extract(s, 0)
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def ls_solve_tiled(
         dof_per_env: int,
         pairs: BodyPairSlots,

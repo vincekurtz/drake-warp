@@ -323,7 +323,7 @@ def eval_patch_block(
         )
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def eval_patch_per_slot(
     active: wp.array[int],
     pairs: BodyPairSlots,
@@ -364,7 +364,7 @@ def eval_patch_per_slot(
     )
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def eval_patch_quantities(
     active: wp.array[int],
     pairs: BodyPairSlots,

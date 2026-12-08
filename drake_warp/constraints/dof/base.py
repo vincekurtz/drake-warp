@@ -361,7 +361,7 @@ def _make_dof_build_kernel(Payload, constraints):
     clear = fold(noop, [c.make_clear_row(Payload) for c in constraints], pair)
     build = fold(noop, [c.make_build_row(Payload) for c in constraints], pair)
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def build_dof_rows(ctx: DofBuildContext, cs: Payload):
         env, i = wp.tid()
         if i >= ctx.dof_per_env:
@@ -726,7 +726,7 @@ def _make_clique_build_kernel(Payload, entries):
     clear = fold(noop, [c.make_clear_row(Payload) for c, _ in entries], pair)
     build = fold(noop, [c.make_build_row(Payload) for c, _ in entries], pair)
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def build_clique_rows(ctx: DofBuildContext, cs: Payload):
         env, k = wp.tid()
         clear(ctx, cs, env, k)

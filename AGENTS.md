@@ -205,6 +205,9 @@ invariants.
   kernel accumulators. Ruff UP018 is disabled so they are not removed.
 - Every kernel module sets `wp.set_module_options({"enable_backward": False})`.
   Reverse-mode differentiation is unsupported.
+- A `module="unique"` kernel does not inherit its file's module options.
+  Pass `enable_backward=False` on its decorator, or Warp emits the adjoint
+  of every function it calls.
 - Device float arrays are float32. Host validation precision is separate and
   does not imply a second solver precision.
 

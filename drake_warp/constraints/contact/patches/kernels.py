@@ -195,7 +195,7 @@ def drake_assign_patch_slots(
     pairs.env_active_count[env] = slot_base + count
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def drake_assign_patch_slots_tiled(
     slot_base: int,
     num_pairs: int,
@@ -465,7 +465,7 @@ def make_drake_scatter_pairs_kernel():
     cpoint = wp.vec3
     cscalar = wp.float32
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def scatter_pairs(
         active_count: int,
         bodies_per_env: int,

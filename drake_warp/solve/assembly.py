@@ -72,7 +72,7 @@ def momentum_entry(a: SolveMomentum, env: int, i: int, j: int) -> wp.float32:
     return wp.float32(0.0)
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def compute_scale(
     dof_per_env: int,
     dyn: DynamicsResult,
@@ -100,7 +100,7 @@ def compute_scale(
     a_inv_diag[env, i] = di * di
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def init_newton_state(
     newton_active: wp.array[int],
     converged_env: wp.array[int],
@@ -168,7 +168,7 @@ def convergence_terms(
     )
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def update_active_conditional(
     max_iterations: int,
     closing_an_iteration: int,
@@ -300,7 +300,7 @@ def update_active_conditional(
     wp.atomic_add(active_count, 0, 1)
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def pack_pair_hessian_products(
     first_env: int,
     active: wp.array[int],
@@ -367,7 +367,7 @@ def pack_pair_hessian_products(
     GJ_pack[batch_env, row0 + 5, c] = gw[2]
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def scatter_direction(
     active: wp.array[int],
     dyn: DynamicsResult,
@@ -415,7 +415,7 @@ def scatter_direction(
     dv[env, i] = out
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def scatter_dense_hessian(
     dense_dofs: wp.array[int],
     hessian_dense: wp.array3d[wp.float32],
@@ -447,7 +447,7 @@ def make_assemble_gradient_terms(Payload, dof_terms, clique_grad):
         The `assemble_gradient_terms` kernel.
     """
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def assemble_gradient_terms(
         active: wp.array[int],
         pairs: BodyPairSlots,
@@ -589,7 +589,7 @@ def make_reduce_state_terms(block_dim: int):
     T = int(block_dim)
     vec4 = wp.vec4
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def reduce_state_terms(
         active: wp.array[int],
         dof_per_env: int,
@@ -674,7 +674,7 @@ def make_hessian_from_products(Payload, clique_entry):
         The `hessian_from_products` kernel.
     """
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def hessian_from_products(
         active: wp.array[int],
         dense_dof: int,
@@ -774,7 +774,7 @@ def make_tiled_hessian_assembly(
             return dtype(1.0) / wp.sqrt(d)
         return dtype(1.0)
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def hessian_assemble_tiled(
         active: wp.array[int],
         pairs: BodyPairSlots,
@@ -942,7 +942,7 @@ def make_blocked_hessian_products(
                 break
         return hit
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def hessian_products_blocked(
         active: wp.array[int],
         pairs: BodyPairSlots,

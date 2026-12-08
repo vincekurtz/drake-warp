@@ -41,7 +41,7 @@ def make_padded_solve_kernels(dtype=wp.float32):
             return dtype(1.0) / wp.sqrt(d)
         return dtype(1.0)
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def _init_padding_block(
         chol_a: wp.array3d[dtype],
         rhs: wp.array3d[dtype],
@@ -65,7 +65,7 @@ def make_padded_solve_kernels(dtype=wp.float32):
             scale[env, i] = dtype(1.0)
             rhs[env, i, 0] = dtype(0.0)
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def _hessian_scale_and_rhs(
         active: wp.array[int],
         active_size: int,
@@ -93,7 +93,7 @@ def make_padded_solve_kernels(dtype=wp.float32):
         scale[env, i] = si
         rhs[env, i, 0] = -grad[env, i] * si
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def _flag_usable_solution(
         active: wp.array[int],
         src: wp.array3d[dtype],
@@ -134,7 +134,7 @@ def make_padded_solve_kernels(dtype=wp.float32):
             ok = int(-1)
         usable[env] = ok
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def _unpack_solution_batched(
         active: wp.array[int],
         src: wp.array3d[dtype],
@@ -196,7 +196,7 @@ def make_tiled_cholesky_kernel(n: int, block_threads: int, dtype=wp.float32):
     factor. Launch with the same `block_threads`.
     """
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def scale_factor_solve_tiled(
         active: wp.array[int],
         hessian: wp.array3d[dtype],

@@ -43,7 +43,7 @@ def _make_zero_kernel(dtype, count: int):
 
     if count == 2:
 
-        @wp.kernel(module="unique")
+        @wp.kernel(module="unique", enable_backward=False)
         def k2(a: wp.array[dtype], b: wp.array[dtype]):
             i = wp.tid()
             if i < a.shape[0]:
@@ -55,7 +55,7 @@ def _make_zero_kernel(dtype, count: int):
 
     if count == 3:
 
-        @wp.kernel(module="unique")
+        @wp.kernel(module="unique", enable_backward=False)
         def k3(a: wp.array[dtype], b: wp.array[dtype], c: wp.array[dtype]):
             i = wp.tid()
             if i < a.shape[0]:
@@ -67,7 +67,7 @@ def _make_zero_kernel(dtype, count: int):
 
         return k3
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def k4(
         a: wp.array[dtype],
         b: wp.array[dtype],
@@ -98,7 +98,7 @@ def _make_copy_kernel(dtype, count: int):
         raise ValueError(f"copy_many fuses 2-3 pairs, not {count}.")
     if count == 2:
 
-        @wp.kernel(module="unique")
+        @wp.kernel(module="unique", enable_backward=False)
         def c2(
             a_src: wp.array[dtype],
             a_dst: wp.array[dtype],
@@ -113,7 +113,7 @@ def _make_copy_kernel(dtype, count: int):
 
         return c2
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def c3(
         a_src: wp.array[dtype],
         a_dst: wp.array[dtype],

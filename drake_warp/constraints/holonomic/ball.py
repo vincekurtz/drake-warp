@@ -57,7 +57,7 @@ class BallData:
     Rinv: wp.array2d[wp.float32]  # R⁻¹ from w; 0 marks an inactive row. [kg]
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def _build_ball_rows(
     d: BallData,
     pairs: BodyPairSlots,
@@ -108,7 +108,7 @@ def _build_ball_rows(
     seat_slot(env, d.slot_base + k, lbB, lbA, f, pairs)
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def _eval_ball_quantities(
     active: wp.array[int],
     pairs: BodyPairSlots,

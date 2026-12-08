@@ -249,7 +249,7 @@ def pair_jacobian_column(
 # -- Body spatial velocities ------------------------------------------
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def body_spatial_velocities(
     active: wp.array[int],
     pairs: BodyPairSlots,
@@ -334,7 +334,7 @@ def body_spatial_velocities(
     )
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def advance_body_velocities(
     active: wp.array[int],
     pairs: BodyPairSlots,
@@ -359,7 +359,7 @@ def advance_body_velocities(
     V_WBcm_W[body] = V_WBcm_W[body] + alpha[env] * delta_V_WBcm_W[body]
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def pair_relative_velocities(
     active: wp.array[int],
     pairs: BodyPairSlots,
@@ -397,7 +397,7 @@ def pair_relative_velocities(
 # -- Constraint Hessian (dense reference version) -----------------------
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def accumulate_pair_hessian_dense(
     pairs: BodyPairSlots,
     dyn: DynamicsResult,

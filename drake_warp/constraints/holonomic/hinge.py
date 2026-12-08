@@ -76,7 +76,7 @@ class HingeData:
     #   rotational rows.                                               [kg·m²]
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def _build_hinge_rows(
     d: HingeData,
     pairs: BodyPairSlots,
@@ -170,7 +170,7 @@ def _build_hinge_rows(
     seat_slot(env, d.slot_base + k, lbB, lbA, f, pairs)
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def _eval_hinge_quantities(
     active: wp.array[int],
     pairs: BodyPairSlots,

@@ -70,7 +70,7 @@ class DistanceData:
     Rinv: wp.array2d[wp.float32]  # R⁻¹ from w; 0 marks an inactive row. [kg]
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def _build_distance_rows(
     d: DistanceData,
     pairs: BodyPairSlots,
@@ -190,7 +190,7 @@ def _distance_terms(
     return wp.vec3(gamma, hdiag, cost)
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def _eval_distance_quantities(
     active: wp.array[int],
     pairs: BodyPairSlots,
