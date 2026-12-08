@@ -949,6 +949,109 @@ def test_the_packed_contraction_matches_the_dense_accumulation(test, device):
     )
 
 
+def test_dummy_dofs_solved_apart_match_a_fully_dense_solve(test, device, scene):
+    """Leaving the dummy DOFs out of the dense system changes nothing.
+
+    A loop-closing joint's dummy DOFs have diagonal rows of H, so the solver
+    factors only the other DOFs and solves the dummy rows one at a time.
+    The same scene stepped by a solver whose dense system holds every DOF
+    must reach the same state and Hessian, with zero dummy velocities. The
+    `mixed` scene interleaves the dummy DOFs with tree DOFs.
+    """
+    from drake_warp.solve import loop as loop_module
+
+    def scene_model():
+        if scene == "mixed":
+            return fixtures.mixed_closures(
+                num_worlds=2, device=device
+            ).newton_model
+        return fixtures.closed_boxes(
+            num_worlds=2, device=device, closure=scene
+        ).newton_model
+
+    def step(solver, model, steps):
+        state_0, state_1 = model.state(), model.state()
+        control = model.control()
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        for _ in range(steps):
+            state_0.clear_forces()
+            solver.step(state_0, state_1, control, None, 1.0 / 240.0)
+            state_0, state_1 = state_1, state_0
+        return state_0
+
+    model = scene_model()
+    split = SolverDrake(model)
+    solve = split.convex_solve
+    test.assertTrue(solve.compact)
+    dummies = np.flatnonzero(solve.dof_dense.numpy() < 0)
+    test.assertEqual(dummies.size, solve.dof_per_env - solve.dense_dof)
+    if scene == "mixed":
+        # Some dummy DOF precedes a DOF of the dense system.
+        test.assertLess(dummies.min(), solve.dense_dofs.numpy().max())
+    split_state = step(split, model, 30)
+
+    dense_model = scene_model()
+    original = loop_module._dense_dofs
+    loop_module._dense_dofs = lambda off_tree, maps: np.arange(
+        len(off_tree), dtype=np.int32
+    )
+    try:
+        dense = SolverDrake(dense_model)
+    finally:
+        loop_module._dense_dofs = original
+    test.assertFalse(dense.convex_solve.compact)
+    dense_state = step(dense, dense_model, 30)
+
+    np.testing.assert_allclose(
+        split_state.body_q.numpy(),
+        dense_state.body_q.numpy(),
+        rtol=0.0,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        split_state.body_qd.numpy(),
+        dense_state.body_qd.numpy(),
+        rtol=0.0,
+        atol=1e-4,
+    )
+    H_split = solve.hessian.numpy()
+    H_dense = dense.convex_solve.hessian.numpy()
+    np.testing.assert_allclose(
+        H_split, H_dense, rtol=1e-4, atol=1e-5 * np.abs(H_dense).max()
+    )
+    np.testing.assert_array_equal(solve.v_env.numpy()[:, dummies], 0.0)
+
+
+def test_the_dense_system_keeps_every_dof_a_mimic_names(test, device):
+    """The dense system holds every tree DOF and every mimic DOF.
+
+    A dummy DOF has a diagonal row of H unless a mimic coupler names it,
+    which adds an off-diagonal entry.
+    """
+    from drake_warp.intake.mimic import MimicIndexMaps
+    from drake_warp.solve.loop import _dense_dofs
+
+    off_tree = np.array([0.0, 1.0, 0.0, 1.0, 1.0, 0.0])
+
+    def maps(follower, leader):
+        def ints(values):
+            return wp.array(values, dtype=int, device=device)
+
+        return MimicIndexMaps(
+            count=len(follower),
+            dof_follower=ints(follower),
+            dof_leader=ints(leader),
+            follower_joint=wp.zeros((1, len(follower)), dtype=int),
+        )
+
+    test.assertEqual(_dense_dofs(off_tree, None).tolist(), [0, 2, 5])
+    test.assertEqual(_dense_dofs(off_tree, maps([2], [0])).tolist(), [0, 2, 5])
+    test.assertEqual(
+        _dense_dofs(off_tree, maps([4], [0])).tolist(), [0, 2, 4, 5]
+    )
+    test.assertEqual(_dense_dofs(np.ones(4), None).tolist(), [0])
+
+
 # --- what the solver builds from the model ----------------------------------
 
 
@@ -1750,6 +1853,12 @@ add_function_test(
 )
 add_function_test(
     TestDrakeHolonomicConstraints,
+    "test_the_dense_system_keeps_every_dof_a_mimic_names",
+    test_the_dense_system_keeps_every_dof_a_mimic_names,
+    devices=devices,
+)
+add_function_test(
+    TestDrakeHolonomicConstraints,
     "test_three_balls_in_one_world_each_hold_their_anchors",
     test_three_balls_in_one_world_each_hold_their_anchors,
     devices=devices,
@@ -1777,6 +1886,27 @@ add_function_test(
     "test_three_universals_in_one_world_each_hold_their_joint",
     test_three_universals_in_one_world_each_hold_their_joint,
     devices=devices,
+)
+add_function_test(
+    TestDrakeHolonomicConstraints,
+    "test_dummy_dofs_solved_apart_match_a_fully_dense_solve_ball",
+    test_dummy_dofs_solved_apart_match_a_fully_dense_solve,
+    devices=devices,
+    scene="ball",
+)
+add_function_test(
+    TestDrakeHolonomicConstraints,
+    "test_dummy_dofs_solved_apart_match_a_fully_dense_solve_revolute",
+    test_dummy_dofs_solved_apart_match_a_fully_dense_solve,
+    devices=devices,
+    scene="revolute",
+)
+add_function_test(
+    TestDrakeHolonomicConstraints,
+    "test_dummy_dofs_solved_apart_match_a_fully_dense_solve_mixed",
+    test_dummy_dofs_solved_apart_match_a_fully_dense_solve,
+    devices=devices,
+    scene="mixed",
 )
 
 

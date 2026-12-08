@@ -25,7 +25,6 @@ import warp as wp
 
 from drake_warp.constraints.dof.base import DofConstraintSet
 from drake_warp.constraints.pairs import BodyPairSlots
-from drake_warp.dynamics.stage import DynamicsResult
 from drake_warp.intake.maps import Layout
 from drake_warp.math.blocked_cholesky import BlockCholeskySolverBatched
 from drake_warp.math.linalg import make_padded_solve_kernels
@@ -95,12 +94,10 @@ def _solve(device, H_list, g_list, *, rel_shift=0.0, force_fallback=False):
     assemble = make_hessian_from_products(
         constraints.CliquePayload, constraints.clique_hessian_entry
     )
-    # The two per-step bundles the assembly reads. Only the members it reads
-    # need seating: no active slots, and `hess` as the dynamics matrix.
+    # The assembly reads only the active slot count from the slot bundle (no
+    # active slots), and `hess` as A in an identity solve space.
     pairs = BodyPairSlots()
     pairs.env_active_count = wp.zeros(envs, dtype=int, device=device)
-    dyn = DynamicsResult()
-    dyn.dynamics_matrix_env = hess
     no_patches = wp.zeros(envs, dtype=int, device=device)
     empty_pack = wp.zeros((envs, 6, n), dtype=wp.float32, device=device)
     zero_hdiag = wp.zeros((envs, n), dtype=wp.float32, device=device)
@@ -137,8 +134,9 @@ def _solve(device, H_list, g_list, *, rel_shift=0.0, force_fallback=False):
             0,
             active,
             pairs,
-            dyn,
             n,
+            wp.array(np.arange(n), dtype=int, device=device),
+            hess,
             empty_pack,
             empty_pack,
             zero_hdiag,

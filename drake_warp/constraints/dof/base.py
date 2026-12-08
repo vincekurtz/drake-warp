@@ -633,10 +633,13 @@ def _make_clique_hessian_scatter(Payload, entries):
     """Combine the clique off-diagonal scatters for tiled assembly.
 
     The result has signature `(cs, env, lane, stride, row_hessian,
-    hessian)` and atomically adds J_ci J_cj G_c to `hessian[env, i, j]` for
-    i ≠ j, striding over rows. It runs after the tile store, since writing
-    into the shared tile would be block-collective. It never touches the
-    diagonal, so Jacobi scales read from it afterwards are unaffected.
+    dof_dense, hessian)` and atomically adds J_ci J_cj G_c to
+    `hessian[env, dof_dense[i], dof_dense[j]]` for i ≠ j, striding over
+    rows. `dof_dense` maps a DOF to its row of the dense Newton system
+    (`solve/loop.py`), which holds every DOF a clique names. It runs after
+    the tile store, since writing into the shared tile would be
+    block-collective. It never touches the diagonal, so Jacobi scales read
+    from it afterwards are unaffected.
     """
 
     @wp.func
@@ -646,6 +649,7 @@ def _make_clique_hessian_scatter(Payload, entries):
         lane: int,
         stride: int,
         row_hessian: wp.array2d[wp.float32],
+        dof_dense: wp.array[int],
         hessian: wp.array3d[wp.float32],
     ):
         pass
@@ -658,10 +662,11 @@ def _make_clique_hessian_scatter(Payload, entries):
             lane: int,
             stride: int,
             row_hessian: wp.array2d[wp.float32],
+            dof_dense: wp.array[int],
             hessian: wp.array3d[wp.float32],
         ):
-            prev(cs, env, lane, stride, row_hessian, hessian)
-            cur(cs, env, lane, stride, row_hessian, hessian)
+            prev(cs, env, lane, stride, row_hessian, dof_dense, hessian)
+            cur(cs, env, lane, stride, row_hessian, dof_dense, hessian)
 
         return both
 
@@ -684,6 +689,7 @@ def _clique_scatter_link(Payload, c, offset):
         lane: int,
         stride: int,
         row_hessian: wp.array2d[wp.float32],
+        dof_dense: wp.array[int],
         hessian: wp.array3d[wp.float32],
     ):
         for k in range(lane, K, stride):
@@ -695,8 +701,8 @@ def _clique_scatter_link(Payload, c, offset):
                             wp.atomic_add(
                                 hessian,
                                 env,
-                                clique_dof(cs, env, k, a),
-                                clique_dof(cs, env, k, b),
+                                dof_dense[clique_dof(cs, env, k, a)],
+                                dof_dense[clique_dof(cs, env, k, b)],
                                 clique_coef(cs, env, k, a)
                                 * clique_coef(cs, env, k, b)
                                 * G,

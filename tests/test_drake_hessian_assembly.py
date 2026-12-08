@@ -140,28 +140,31 @@ def _stepped_solver(
 
 
 def _outputs(solver, fill: float):
-    """Fresh output arrays for one assembly, prefilled with `fill`."""
+    """Fresh solve-space output arrays for one assembly, filled with `fill`."""
     solve = solver.convex_solve
-    E, N = solve.num_envs, solve.dof_per_env
+    E, n = solve.num_envs, solve.dense_dof
     dev = solve.device
     return {
-        "hessian": wp.full((E, N, N), fill, dtype=wp.float32, device=dev),
-        "scale": wp.full((E, N), fill, dtype=wp.float32, device=dev),
-        "rhs": wp.full((E, N, 1), fill, dtype=wp.float32, device=dev),
+        "hessian": wp.full((E, n, n), fill, dtype=wp.float32, device=dev),
+        "scale": wp.full((E, n), fill, dtype=wp.float32, device=dev),
+        "rhs": wp.full((E, n, 1), fill, dtype=wp.float32, device=dev),
     }
 
 
 def _assemble_tiled(solver, active, out) -> None:
-    """Launch the tiled assembly on the solver's current pools into `out`."""
+    """Launch the tiled assembly on the solver's current pools into `out`.
+
+    Like the solver, it assembles in the dense solve space.
+    """
     solve = solver.convex_solve
     dyn = solver.last_dynamics_result
-    N, S = solve.dof_per_env, solve.num_slots
+    n, S = solve.dense_dof, solve.num_slots
     block_dim = device_block_dim(solve.device, HESSIAN_TILE_THREADS)
     if solve._tiled_solve is not None:
         kernel = solve._tiled_solve[0]
     else:
         kernel = make_tiled_hessian_assembly(
-            N,
+            n,
             hessian_k_block(6 * S),
             block_dim,
             solve.constraints.CliquePayload,
@@ -176,14 +179,16 @@ def _assemble_tiled(solver, active, out) -> None:
             solve.span_b,
             solve.span_a,
             dyn,
-            N,
+            solve.dense_dofs,
+            solve.dof_dense,
+            solve._a_dense(dyn),
             solve.pool["G_ww"],
             solve.pool["G_wv"],
             solve.pool["G_vv"],
-            solve.dof_hdiag,
+            solve.hdiag_dense,
             solve.constraints.clique_payload,
             solve.constraints.row_hessian,
-            solve.grad,
+            solve.grad_dense,
             out["hessian"],
             out["scale"],
             out["rhs"],
@@ -203,32 +208,42 @@ def _assemble_per_entry(
     """
     solve = solver.convex_solve
     dyn = solver.last_dynamics_result
-    E, N, S = solve.num_envs, solve.dof_per_env, solve.num_slots
+    E, n, S = solve.num_envs, solve.dense_dof, solve.num_slots
     dev = solve.device
     scale_and_rhs = make_padded_solve_kernels()[1]
-    J_pack = wp.full((E, 6 * S, N), fill, dtype=wp.float32, device=dev)
-    GJ_pack = wp.full((E, 6 * S, N), fill, dtype=wp.float32, device=dev)
-    chol_a = wp.full((E, N, N), fill, dtype=wp.float32, device=dev)
+    J_pack = wp.full((E, 6 * S, n), fill, dtype=wp.float32, device=dev)
+    GJ_pack = wp.full((E, 6 * S, n), fill, dtype=wp.float32, device=dev)
+    chol_a = wp.full((E, n, n), fill, dtype=wp.float32, device=dev)
     pools = (solve.pool["G_ww"], solve.pool["G_wv"], solve.pool["G_vv"])
     wp.launch(
         solve.k.pack_pair_hessian_products,
-        dim=(E, S, N),
-        inputs=[0, active, solve.slots, dyn, N, *pools, J_pack, GJ_pack],
+        dim=(E, S, n),
+        inputs=[
+            0,
+            active,
+            solve.slots,
+            dyn,
+            n,
+            solve.dense_dofs,
+            *pools,
+            J_pack,
+            GJ_pack,
+        ],
         device=dev,
     )
     wp.launch(
         scale_and_rhs,
-        dim=(E, N),
+        dim=(E, n),
         inputs=[
             0,
             active,
             solve.slots.env_active_count,
-            N,
-            dyn.dynamics_matrix_env,
+            n,
+            solve._a_dense(dyn),
             J_pack,
             GJ_pack,
-            solve.dof_hdiag,
-            solve.grad,
+            solve.hdiag_dense,
+            solve.grad_dense,
             out["scale"],
             out["rhs"],
         ],
@@ -236,16 +251,17 @@ def _assemble_per_entry(
     )
     wp.launch(
         solve._hessian_from_products,
-        dim=(E, N, N),
+        dim=(E, n, n),
         inputs=[
             0,
             active,
             solve.slots,
-            dyn,
-            N,
+            n,
+            solve.dense_dofs,
+            solve._a_dense(dyn),
             J_pack,
             GJ_pack,
-            solve.dof_hdiag,
+            solve.hdiag_dense,
             solve.constraints.clique_payload,
             solve.constraints.row_hessian,
             out["scale"],
@@ -261,18 +277,20 @@ def _assemble_per_entry(
 def _reference(solver, J_pack, GJ_pack):
     """Contract `A + J_packᵀ GJ_pack + diag(dof_hdiag)` in float64, per world.
 
-    Only rows `[0, 6 * env_active_count)` are contracted, as in both kernels;
-    the packed operands past that count hold the caller's prefill. Couplers
-    are not included.
+    The result is in solve space, with A and `dof_hdiag` read at the dense
+    system's DOFs. Only rows `[0, 6 * env_active_count)` are contracted, as
+    in both kernels; the packed operands past that count hold the caller's
+    prefill. Couplers are not included.
     """
     solve = solver.convex_solve
+    dofs = solve.dense_dofs.numpy()
     a_env = solver.last_dynamics_result.dynamics_matrix_env.numpy().astype(
         np.float64
-    )
+    )[:, dofs][:, :, dofs]
     n_active = solve.slots.env_active_count.numpy()
     jp = J_pack.numpy().astype(np.float64)
     gjp = GJ_pack.numpy().astype(np.float64)
-    hdiag = solve.dof_hdiag.numpy().astype(np.float64)
+    hdiag = solve.dof_hdiag.numpy().astype(np.float64)[:, dofs]
     ref = np.empty_like(a_env)
     for e in range(solve.num_envs):
         rows = 6 * int(n_active[e])
@@ -282,11 +300,11 @@ def _reference(solver, J_pack, GJ_pack):
 
 def _expected_tiled_routing(solve) -> bool:
     """Restate the tiled-routing condition of `solve/buffers.py`."""
-    N, S = solve.dof_per_env, solve.num_slots
+    n, S = solve.dense_dof, solve.num_slots
     k_block = hessian_k_block(6 * S)
-    tile_bytes = 4 * (N * N + 2 * k_block * N)
+    tile_bytes = 4 * (n * n + 2 * k_block * n)
     return (
-        solve.padded_dof == N
+        solve.padded_dof == n
         and S > 0
         and tile_bytes <= HESSIAN_TILE_SHARED_BYTES
     )
@@ -450,7 +468,10 @@ def test_agreement_with_a_loop_closure(test, device, closure):
         tiled["scale"].numpy(), per_entry["scale"].numpy(), rtol=1e-5, atol=0.0
     )
     np.testing.assert_allclose(
-        tiled["rhs"].numpy(), per_entry["rhs"].numpy(), rtol=1e-5, atol=1e-7
+        tiled["rhs"].numpy(),
+        per_entry["rhs"].numpy(),
+        rtol=1e-5,
+        atol=1e-7,
     )
 
 
@@ -584,7 +605,7 @@ def test_the_jacobi_shift_lands_on_the_scaled_diagonal(test, device):
     )
     scaled = scale[:, :, None] * hessian * scale[:, None, :]
     np.testing.assert_allclose(chol_plain, scaled, rtol=1e-5, atol=1e-6)
-    eye = np.broadcast_to(np.eye(solve.dof_per_env), chol_plain.shape)
+    eye = np.broadcast_to(np.eye(solve.dense_dof), chol_plain.shape)
     np.testing.assert_allclose(
         chol_shifted - chol_plain, eps * eye, rtol=0.0, atol=1e-6
     )
@@ -613,8 +634,8 @@ def test_the_solver_uses_the_shift_it_was_configured_with(test, device):
         solver = _stepped_solver(model, rigid_contact_max=budget, config=config)
         solve = solver.convex_solve
         assert (solve._tiled_solve is not None) == tiled
-        n = solve.dof_per_env
-        hessian = solve.hessian.numpy()[0].astype(np.float64)
+        n = solve.dense_dof
+        hessian = solve.hessian_dense.numpy()[0].astype(np.float64)
         scale = solve.chol_scale.numpy()[0, :n].astype(np.float64)
         scaled = scale[:, None] * hessian * scale[None, :] + eps * np.eye(n)
         if tiled:

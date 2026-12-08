@@ -24,6 +24,12 @@ Search direction. With S = diag(H)^(-1/2) and diagonal shift
 If y is not finite or Δv is not a descent direction (∇ℓᵀΔv ≥ 0), the
 diagonal fallback Δv = -S² ∇ℓ is used instead.
 
+Solve space. A loop-closure dummy DOF has no M block, body Jacobian
+column, or clique row, so its row of H is diagonal. The system is
+factored densely over the other n = `dense_dof` DOFs only, wherever they
+fall in DOF order: row k of the dense system is DOF `dense_dofs[k]`. The
+dummy rows of the same system are solved one at a time.
+
 Line search. Along φ(α) = ℓ(v + α Δv), the momentum part is quadratic,
 
     φ_A'(α) = (A v - r)ᵀΔv + α ΔvᵀA Δv,

@@ -1,9 +1,10 @@
 """Buffer allocation for `DrakeConvexSolve`.
 
 Every buffer is allocated once, so the Newton loop can be captured in a
-graph. Shapes use E environments, N DOFs per environment, S body-pair slots
-per environment (the sum of the body-pair constraints' `rows()`), and B
-bodies in total. Float buffers are float32.
+graph. Shapes use E environments, N DOFs per environment, n ≤ N dense DOFs
+per environment (`dense_dof`, the leading DOFs the dense Newton system
+covers), S body-pair slots per environment (the sum of the body-pair
+constraints' `rows()`), and B bodies in total. Float buffers are float32.
 """
 
 import warp as wp
@@ -88,7 +89,7 @@ class SolveBuffersMixin:
         # Σ_s J_sᵀ Γ_s over body-pair slots   [N·s or N·m·s]
         self.constraint_impulse = zeros((E, N))
         self.grad = zeros((E, N))  # ∇ℓ = A v - r - j   [N·s or N·m·s]
-        # Packed Hessian operands [batch, 6S, N]: rows 6s..6s+5 hold J_s
+        # Packed Hessian operands [batch, 6S, n]: rows 6s..6s+5 hold J_s
         # (J_pack) and G_s J_s (GJ_pack), so Σ_s J_sᵀ G_s J_s = J_packᵀ GJ_pack.
         # The tiled path allocates neither. Sized in `_allocate_cholesky`.
         self.J_pack = None
@@ -161,14 +162,34 @@ class SolveBuffersMixin:
         self._allocate_cholesky()
 
     def _allocate_cholesky(self) -> None:
-        """Allocate the Hessian, the padded factorization scratch and `L`."""
+        """Allocate the Hessian, the padded factorization scratch and `L`.
+
+        H is [E, N, N], in DOF order. The dense system works on solve-space
+        buffers ([E, n] and [E, n, n], `*_dense`); without `compact` they
+        alias the DOF-ordered ones. H entries that couple a left-out DOF to
+        any other DOF are zero and never written. The factorization scratch
+        is padded to the Cholesky tile.
+        """
         E, N, S = self.num_envs, self.dof_per_env, self.num_slots
+        n = self.dense_dof
         dev = self.device
 
         def zeros(shape, dtype=wp.float32):
             return wp.zeros(shape, dtype=dtype, device=dev)
 
         self.hessian = zeros((E, N, N))  # H
+        if self.compact:
+            self.hessian_dense = zeros((E, n, n))  # H in solve space
+            self.a_dense = zeros((E, n, n))  # A in solve space, per step
+            self.grad_dense = zeros((E, n))  # ∇ℓ in solve space
+            self.hdiag_dense = zeros((E, n))  # `dof_hdiag` in solve space
+            self.dv_dense = zeros((E, n))  # Δv in solve space
+        else:
+            self.hessian_dense = self.hessian
+            self.a_dense = None  # the step's A is used directly
+            self.grad_dense = self.grad
+            self.hdiag_dense = self.dof_hdiag
+            self.dv_dense = self.dv_env
         # Dense Cholesky scratch: the padded Hessian, rhs and solution.
         self.chol_a = wp.zeros(
             (E, self.padded_dof, self.padded_dof), dtype=wp.float32, device=dev
@@ -192,7 +213,7 @@ class SolveBuffersMixin:
         ) = make_padded_solve_kernels()
         # The padding outside the active block is invariant, so it is filled
         # once here; the per-iteration passes write the active block only.
-        if self.padded_dof > self.dof_per_env:
+        if self.padded_dof > n:
             wp.launch(
                 init_padding_block,
                 dim=(E, self.padded_dof, self.padded_dof),
@@ -200,7 +221,7 @@ class SolveBuffersMixin:
                     self.chol_a,
                     self.chol_rhs,
                     self.chol_scale,
-                    self.dof_per_env,
+                    n,
                 ],
                 device=dev,
             )
@@ -208,37 +229,35 @@ class SolveBuffersMixin:
         # usable.
         self.chol_usable = wp.zeros(E, dtype=int, device=dev)
 
-        # Cooperative-tile Hessian assembly and solve, for environments small
+        # Cooperative-tile Hessian assembly and solve, for dense blocks small
         # enough to hold an n x n tile. `default_cholesky_block_size` routes
-        # those to the single-tile Cholesky, so `padded_dof == dof_per_env` is
+        # those to the single-tile Cholesky, so `padded_dof == dense_dof` is
         # the condition. Wider models use the thread-per-entry assembly and the
         # blocked walk.
         self._tiled_block_dim = device_block_dim(dev, HESSIAN_TILE_THREADS)
         self._chol_block_dim = device_block_dim(
-            dev, single_tile_cholesky_block_dim(self.dof_per_env)
+            dev, single_tile_cholesky_block_dim(n)
         )
         k_block = hessian_k_block(6 * S)
-        tile_bytes = 4 * (self.dof_per_env**2 + 2 * k_block * self.dof_per_env)
+        tile_bytes = 4 * (n**2 + 2 * k_block * n)
         if (
-            self.padded_dof == self.dof_per_env
+            self.padded_dof == n
             and S > 0
             and tile_bytes <= HESSIAN_TILE_SHARED_BYTES
         ):
             self._tiled_solve = (
                 make_tiled_hessian_assembly(
-                    self.dof_per_env,
+                    n,
                     k_block,
                     self._tiled_block_dim,
                     self.constraints.CliquePayload,
                     self.constraints.clique_hessian_scatter,
                 ),
-                make_tiled_cholesky_kernel(
-                    self.dof_per_env, self._chol_block_dim
-                ),
+                make_tiled_cholesky_kernel(n, self._chol_block_dim),
             )
         else:
-            batch = min(E, max(1, _PACKED_JACOBIAN_BYTES // max(48 * S * N, 1)))
-            self.J_pack = zeros((batch, 6 * S, N))
+            batch = min(E, max(1, _PACKED_JACOBIAN_BYTES // max(48 * S * n, 1)))
+            self.J_pack = zeros((batch, 6 * S, n))
             self.GJ_pack = zeros(self.J_pack.shape)
 
         # Thread-per-entry Hessian assembly, for environments too wide for the

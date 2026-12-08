@@ -9,6 +9,7 @@ captured in a graph; outside capture, Warp runs it as a host loop. See
 
 from dataclasses import dataclass
 
+import numpy as np
 import warp as wp
 from newton import JointTargetMode
 
@@ -88,6 +89,10 @@ class DrakeConvexSolve(SolveBuffersMixin):
 
     Owns the DOF constraint set, the solve buffers, and the velocity warm
     start. Iteration limits and tolerances come from `DrakeParams`.
+    The dense Newton system covers `dense_dof` DOFs per environment: row k
+    is DOF `dense_dofs[k]`, and `dof_dense[i]` is DOF i's row or -1 (see
+    `solve/__init__.py`). `compact` is True when some DOF is left out, in
+    which case the dense system has its own buffers.
 
     Args:
         dynamics: Supplies A, the body Jacobians, and the layout.
@@ -139,12 +144,24 @@ class DrakeConvexSolve(SolveBuffersMixin):
 
         self.k = make_drake_kernel_table()
 
-        # The batched Cholesky that produces the Newton direction; it pads
-        # every env to its tile.
+        mimic_maps = mimic_index_maps(self.model, layout)
+        dense_dofs = _dense_dofs(
+            self.free_motion.dof_off_tree.numpy()[: self.dof_per_env],
+            mimic_maps,
+        )
+        self.dense_dof = int(dense_dofs.size)
+        self.compact = self.dense_dof < self.dof_per_env
+        dof_dense = np.full(self.dof_per_env, -1, dtype=np.int32)
+        dof_dense[dense_dofs] = np.arange(self.dense_dof, dtype=np.int32)
+        self.dense_dofs = wp.array(dense_dofs, dtype=int, device=self.device)
+        self.dof_dense = wp.array(dof_dense, dtype=int, device=self.device)
+
+        # The batched Cholesky that produces the Newton direction over the
+        # dense DOFs; it pads every env to its tile.
         if block_size is None:
-            block_size = default_cholesky_block_size(self.dof_per_env)
+            block_size = default_cholesky_block_size(self.dense_dof)
         self.block_solver = BlockCholeskySolverBatched(
-            max_num_equations=self.dof_per_env,
+            max_num_equations=self.dense_dof,
             batch_size=self.num_envs,
             block_size=int(block_size),
             device=self.device,
@@ -181,10 +198,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
                 JointLimit(self.model, self.limit_supported),
                 JointFriction(self.model),
                 JointSpring(self.model),
-                MimicCoupler(
-                    self.model,
-                    mimic_index_maps(self.model, layout),
-                ),
+                MimicCoupler(self.model, mimic_maps),
                 TendonDrive(
                     self.model,
                     tendon_index_maps(self.model, layout),
@@ -259,6 +273,13 @@ class DrakeConvexSolve(SolveBuffersMixin):
             device=self.device,
         )
         self._seed_kinematic_velocities()
+        if self.compact:
+            wp.launch(
+                self.k.gather_dense_matrix,
+                dim=(E, self.dense_dof, self.dense_dof),
+                inputs=[dyn.dynamics_matrix_env, self.dense_dofs, self.a_dense],
+                device=self.device,
+            )
 
         wp.launch(
             self.k.compute_scale,
@@ -309,6 +330,13 @@ class DrakeConvexSolve(SolveBuffersMixin):
             ls_tolerance=float(ls_tolerance),
             max_ls_iterations=int(max_ls_iterations),
         )
+        if self.compact:
+            wp.launch(
+                self.k.scatter_dense_hessian,
+                dim=(E, self.dense_dof, self.dense_dof),
+                inputs=[self.dense_dofs, self.hessian_dense, self.hessian],
+                device=self.device,
+            )
 
         return DrakeSolveResult(
             v_env=self.v_env,
@@ -418,6 +446,9 @@ class DrakeConvexSolve(SolveBuffersMixin):
                 self.grad,
                 self.momentum_terms,
                 self.dof_cost_terms,
+                self.dof_dense,
+                self.hdiag_dense,
+                self.grad_dense,
             ],
             device=self.device,
         )
@@ -493,7 +524,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
         Produces the same outputs as the thread-per-entry path.
         """
         assemble, factor_solve = self._tiled_solve
-        E, N = self.num_envs, self.dof_per_env
+        E, n = self.num_envs, self.dense_dof
         wp.launch_tiled(
             assemble,
             dim=E,
@@ -503,15 +534,17 @@ class DrakeConvexSolve(SolveBuffersMixin):
                 self.span_b,
                 self.span_a,
                 dyn,
-                self.dof_per_env,
+                self.dense_dofs,
+                self.dof_dense,
+                self._a_dense(dyn),
                 self.pool["G_ww"],
                 self.pool["G_wv"],
                 self.pool["G_vv"],
-                self.dof_hdiag,
+                self.hdiag_dense,
                 self.constraints.clique_payload,
                 self.constraints.row_hessian,
-                self.grad,
-                self.hessian,
+                self.grad_dense,
+                self.hessian_dense,
                 self.chol_scale,
                 self.chol_rhs,
             ],
@@ -523,12 +556,12 @@ class DrakeConvexSolve(SolveBuffersMixin):
             dim=E,
             inputs=[
                 self.newton_active,
-                self.hessian,
+                self.hessian_dense,
                 self.chol_scale,
-                self.chol_rhs.reshape((E, N)),
+                self.chol_rhs.reshape((E, n)),
                 self.jacobi_shift,
                 self.block_solver.L,
-                self.chol_x.reshape((E, N)),
+                self.chol_x.reshape((E, n)),
                 self.chol_usable,
             ],
             block_dim=self._chol_block_dim,
@@ -537,15 +570,17 @@ class DrakeConvexSolve(SolveBuffersMixin):
 
     def _assemble_packed_hessian(self, dyn, first_env, count):
         """Assemble H and the scaled system for one batch of environments."""
+        n = self.dense_dof
         wp.launch(
             self.k.pack_pair_hessian_products,
-            dim=(count, self.num_slots, self.dof_per_env),
+            dim=(count, self.num_slots, n),
             inputs=[
                 first_env,
                 self.newton_active,
                 self.slots,
                 dyn,
-                self.dof_per_env,
+                n,
+                self.dense_dofs,
                 self.pool["G_ww"],
                 self.pool["G_wv"],
                 self.pool["G_vv"],
@@ -558,17 +593,17 @@ class DrakeConvexSolve(SolveBuffersMixin):
         # The scaled entry S_ii H_ij S_jj needs both diagonal entries of H.
         wp.launch(
             self._hessian_scale_and_rhs,
-            dim=(count, self.dof_per_env),
+            dim=(count, n),
             inputs=[
                 first_env,
                 self.newton_active,
                 self.slots.env_active_count,
-                self.dof_per_env,
-                dyn.dynamics_matrix_env,
+                n,
+                self._a_dense(dyn),
                 self.J_pack,
                 self.GJ_pack,
-                self.dof_hdiag,
-                self.grad,
+                self.hdiag_dense,
+                self.grad_dense,
                 self.chol_scale,
                 self.chol_rhs,
             ],
@@ -576,21 +611,22 @@ class DrakeConvexSolve(SolveBuffersMixin):
         )
         wp.launch(
             self._hessian_from_products,
-            dim=(count, self.dof_per_env, self.dof_per_env),
+            dim=(count, n, n),
             inputs=[
                 first_env,
                 self.newton_active,
                 self.slots,
-                dyn,
-                self.dof_per_env,
+                n,
+                self.dense_dofs,
+                self._a_dense(dyn),
                 self.J_pack,
                 self.GJ_pack,
-                self.dof_hdiag,
+                self.hdiag_dense,
                 self.constraints.clique_payload,
                 self.constraints.row_hessian,
                 self.chol_scale,
                 self.jacobi_shift,
-                self.hessian,
+                self.hessian_dense,
                 self.chol_a,
             ],
             device=self.device,
@@ -601,10 +637,13 @@ class DrakeConvexSolve(SolveBuffersMixin):
 
         Solves (S H S + ε_H I) y = -S ∇ℓ and sets Δv = S y, or the
         diagonal fallback Δv = -S² ∇ℓ if that fails (see
-        `solve/__init__.py`). Uses the cooperative-tile path when the
-        environment fits one tile, else the thread-per-entry path with a
-        blocked Cholesky. Inactive environments are skipped on the device.
+        `solve/__init__.py`). The dense system uses the cooperative-tile
+        path when it fits one tile, else the thread-per-entry path with a
+        blocked Cholesky. With `compact`, the dense solution is scattered
+        to DOF order and the diagonal rows left out are solved one by one.
+        Inactive environments are skipped on the device.
         """
+        n = self.dense_dof
         if self._tiled_solve is not None:
             self._solve_direction_tiled(dyn)
         else:
@@ -617,7 +656,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
                 self.chol_a,
                 self.chol_rhs,
                 self.chol_x,
-                self.dof_per_env,
+                n,
                 self.newton_active,
             )
             # The tiled factorization writes this itself; the blocked walk has
@@ -630,7 +669,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
                     self.chol_x,
                     self.chol_rhs,
                     self.chol_scale,
-                    self.dof_per_env,
+                    n,
                     self.chol_usable,
                 ],
                 device=self.device,
@@ -642,13 +681,36 @@ class DrakeConvexSolve(SolveBuffersMixin):
                 self.newton_active,
                 self.chol_x,
                 self.chol_rhs,
-                self.dv_env,
+                self.dv_dense,
                 self.chol_scale,
                 self.chol_usable,
-                self.dof_per_env,
+                n,
             ],
             device=self.device,
         )
+        if self.compact:
+            wp.launch(
+                self.k.scatter_direction,
+                dim=(self.num_envs, self.dof_per_env),
+                inputs=[
+                    self.newton_active,
+                    dyn,
+                    self.dof_per_env,
+                    self.dof_dense,
+                    self.dv_dense,
+                    self.dof_hdiag,
+                    self.grad,
+                    self.chol_usable,
+                    self.jacobi_shift,
+                    self.hessian,
+                    self.dv_env,
+                ],
+                device=self.device,
+            )
+
+    def _a_dense(self, dyn):
+        """A in solve space: the gathered copy, or A itself if not compact."""
+        return self.a_dense if self.compact else dyn.dynamics_matrix_env
 
     # -- Exact line search -----------------------------------------------------
 
@@ -927,3 +989,28 @@ class DrakeConvexSolve(SolveBuffersMixin):
 
 
 __all__ = ["DrakeConvexSolve", "DrakeSolveResult"]
+
+
+def _dense_dofs(dof_off_tree, mimic_maps) -> np.ndarray:
+    """Return the env-local DOFs of the dense Newton system, ascending.
+
+    A loop-closure dummy DOF has no M block and no body Jacobian column, so
+    its row of H is H_ii alone and it is left out. A mimic coupler adds an
+    off-diagonal entry, so every DOF a coupler names is kept. Tendons refuse
+    loop-closing joints. The result is never empty.
+
+    Args:
+        dof_off_tree: float [N], 1 on the loop-closure dummy DOFs of one
+            environment.
+        mimic_maps: The model's `MimicIndexMaps`, or None.
+
+    Returns:
+        int32 [n], 1 ≤ n ≤ N: row k of the dense system is DOF `dofs[k]`.
+    """
+    keep = np.asarray(dof_off_tree) == 0.0
+    if mimic_maps is not None and mimic_maps.count > 0:
+        for dofs in (mimic_maps.dof_follower, mimic_maps.dof_leader):
+            keep[dofs.numpy()] = True
+    if not keep.any():
+        keep[0] = True
+    return np.flatnonzero(keep).astype(np.int32)
