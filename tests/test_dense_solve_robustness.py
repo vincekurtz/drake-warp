@@ -24,7 +24,6 @@ import numpy as np
 import warp as wp
 
 from drake_warp.constraints.dof.base import DofConstraintSet
-from drake_warp.constraints.pairs import BodyPairSlots
 from drake_warp.intake.maps import Layout
 from drake_warp.math.blocked_cholesky import BlockCholeskySolverBatched
 from drake_warp.math.linalg import make_padded_solve_kernels
@@ -47,9 +46,8 @@ def _solve(device, H_list, g_list, *, rel_shift=0.0, force_fallback=False):
     """Scale, assemble, factor and unpack; return Δv per env and usable flags.
 
     `hessian_from_products` applies the Jacobi scaling as it assembles H, so the
-    dense H is passed as the momentum operator `a_env` with no body-pair slots
-    (`env_active_count = 0`) and a zero `dof_hdiag`; the assembled matrix is
-    then exactly H.
+    dense H is passed as the momentum operator `a_env` with zero slot products
+    and a zero `dof_hdiag`; the assembled matrix is then exactly H.
     """
     envs = len(H_list)
     n = H_list[0].shape[0]
@@ -94,12 +92,8 @@ def _solve(device, H_list, g_list, *, rel_shift=0.0, force_fallback=False):
     assemble = make_hessian_from_products(
         constraints.CliquePayload, constraints.clique_hessian_entry
     )
-    # The assembly reads only the active slot count from the slot bundle (no
-    # active slots), and `hess` as A in an identity solve space.
-    pairs = BodyPairSlots()
-    pairs.env_active_count = wp.zeros(envs, dtype=int, device=device)
-    no_patches = wp.zeros(envs, dtype=int, device=device)
-    empty_pack = wp.zeros((envs, 6, n), dtype=wp.float32, device=device)
+    # No slot products, and `hess` as A in an identity solve space.
+    no_products = wp.zeros((envs, n, n), dtype=wp.float32, device=device)
     zero_hdiag = wp.zeros((envs, n), dtype=wp.float32, device=device)
     hess_out = wp.zeros((envs, n, n), dtype=wp.float32, device=device)
 
@@ -113,13 +107,10 @@ def _solve(device, H_list, g_list, *, rel_shift=0.0, force_fallback=False):
         scale_and_rhs,
         dim=(envs, n),
         inputs=[
-            0,
             active,
-            no_patches,
             n,
             hess,
-            empty_pack,
-            empty_pack,
+            no_products,
             zero_hdiag,
             grad,
             scale,
@@ -131,14 +122,11 @@ def _solve(device, H_list, g_list, *, rel_shift=0.0, force_fallback=False):
         assemble,
         dim=(envs, n, n),
         inputs=[
-            0,
             active,
-            pairs,
             n,
             wp.array(np.arange(n), dtype=int, device=device),
             hess,
-            empty_pack,
-            empty_pack,
+            no_products,
             zero_hdiag,
             constraints.clique_payload,
             constraints.row_hessian,

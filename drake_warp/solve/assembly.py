@@ -8,8 +8,12 @@ are formed on the fly (`pair_jacobian_column`). Kernels read only the shared
 together over one slot range.
 
 Two Hessian paths exist: a cooperative-tile assembly, one environment per
-block with operands staged in shared memory, and a thread-per-entry
-assembly for environments too wide for that tile.
+block with operands staged in shared memory, and, for environments too wide
+for that tile, a blocked contraction of the slot products, one block per
+tile of H (`make_blocked_hessian_products`), followed by a thread-per-entry
+pass that adds the remaining terms and applies the Jacobi scaling.
+`pack_pair_hessian_products` packs the slot Jacobians from the slot
+topology for tests that contract them independently.
 
 Both assemble H in the dense solve space (`solve/__init__.py`): row k is
 DOF `dense_dofs[k]`, and `dof_dense[i]` is DOF i's row, or -1 for a
@@ -603,7 +607,7 @@ def make_reduce_state_terms(block_dim: int):
 
 
 def make_hessian_from_products(Payload, clique_entry):
-    """Build the thread-per-entry Hessian assembly for wide environments.
+    """Build the thread-per-entry pass of the blocked Hessian assembly.
 
     Args:
         Payload: The clique constraints' payload struct type.
@@ -616,14 +620,11 @@ def make_hessian_from_products(Payload, clique_entry):
 
     @wp.kernel(module="unique")
     def hessian_from_products(
-        first_env: int,
         active: wp.array[int],
-        pairs: BodyPairSlots,
         dense_dof: int,
         dense_dofs: wp.array[int],
         a_dense: wp.array3d[wp.float32],
-        J_pack: wp.array3d[wp.float32],
-        GJ_pack: wp.array3d[wp.float32],
+        jgj: wp.array3d[wp.float32],
         hdiag_dense: wp.array2d[wp.float32],
         cs: Payload,
         row_hessian: wp.array2d[wp.float32],
@@ -634,26 +635,27 @@ def make_hessian_from_products(Payload, clique_entry):
     ):
         """One thread per (env, i, j): one entry of H and of S H S + ε_H I.
 
-            H_ij = A_ij + (J_packᵀ GJ_pack)_ij + DOF-constraint terms,
+            H_ij = A_ij + (Σ_s J_sᵀ G_s J_s)_ij + DOF-constraint terms,
 
-        with i, j rows of the solve space (n = `dense_dof`), contracting
-        only rows [0, 6·`env_active_count`). The DOF terms are `hdiag_dense`
-        on the diagonal and clique entries off it, read at DOFs
-        `dense_dofs[i]` and `dense_dofs[j]`. Writes H_ij to `hessian_dense`
-        and S_i H_ij S_j (+ ε_H = `rel_shift` on the diagonal) to `chol_a`,
-        with S = `chol_scale` computed beforehand from the same diagonal.
-        The padding of `chol_a` is left untouched.
+        with i, j rows of the solve space (n = `dense_dof`) and the slot
+        products read from the upper triangle of `jgj`
+        (`make_blocked_hessian_products`), so H is exactly symmetric. The
+        DOF terms are `hdiag_dense` on the diagonal and clique entries off
+        it, read at DOFs `dense_dofs[i]` and `dense_dofs[j]`. Writes H_ij to
+        `hessian_dense` and S_i H_ij S_j (+ ε_H = `rel_shift` on the
+        diagonal) to `chol_a`, with S = `chol_scale` computed beforehand from
+        the same diagonal. The padding of `chol_a` is left untouched.
         """
-        batch_env, i, j = wp.tid()
-        env = first_env + batch_env
+        env, i, j = wp.tid()
         if i >= dense_dof or j >= dense_dof:
             return
         if active[env] == 0:
             return
         h = a_dense[env, i, j]
-        num_rows = 6 * pairs.env_active_count[env]
-        for r in range(num_rows):
-            h += J_pack[batch_env, r, i] * GJ_pack[batch_env, r, j]
+        if i <= j:
+            h += jgj[env, i, j]
+        else:
+            h += jgj[env, j, i]
         if i == j:
             h += hdiag_dense[env, i]
         else:
@@ -812,3 +814,133 @@ def make_tiled_hessian_assembly(
             rhs[env, i, 0] = -grad_dense[env, i] * si
 
     return hessian_assemble_tiled
+
+
+@cache
+def make_blocked_hessian_products(
+    n: int, tile: int, k_block: int, block_threads: int, dtype=wp.float32
+):
+    """Build the blocked contraction Σ_s J_sᵀ G_s J_s for wide environments.
+
+    One block per (environment, `tile` x `tile` block of the dense solve
+    space) on or above the block diagonal, so an n x n product never has to
+    fit in one block's shared memory. Each block stages `k_block` rows of
+    J_s (its row range of columns) and of G_s J_s (its column range) in
+    shared memory, formed from the slot Jacobian spans as in
+    `make_tiled_hessian_block`, and accumulates them with `wp.tile_matmul`.
+
+    Args:
+        n: Rows of the dense solve space per environment.
+        tile: Width of a block of the product.
+        k_block: Contraction depth, a multiple of 6 so no slot is split.
+        block_threads: Threads per block; the launch must use the same width.
+        dtype: Scalar type.
+
+    Returns:
+        `(kernel, num_blocks)`: launch `kernel` with `dim=(E, num_blocks)`.
+    """
+    nb = (n + tile - 1) // tile
+    num_blocks = nb * (nb + 1) // 2
+    slots_per_block = k_block // 6
+    fill_slots = slots_per_block * tile
+    fill_trips = (fill_slots + block_threads - 1) // block_threads
+
+    @wp.kernel(module="unique")
+    def hessian_products_blocked(
+        active: wp.array[int],
+        pairs: BodyPairSlots,
+        span_b: wp.array2d[wp.vec4i],
+        span_a: wp.array2d[wp.vec4i],
+        dyn: DynamicsResult,
+        dense_dofs: wp.array[int],
+        G_ww: wp.array2d[wp.mat33],
+        G_wv: wp.array2d[wp.mat33],
+        G_vv: wp.array2d[wp.mat33],
+        jgj: wp.array3d[dtype],
+    ):
+        """Write block (bi, bj), bi ≤ bj, of Σ_s J_sᵀ G_s J_s to `jgj`.
+
+        `jgj` is [E, n, n] in solve space. Blocks below the diagonal are
+        not written: read entry (i, j) at (min(i, j), max(i, j)). Inactive
+        environments keep their last values.
+        """
+        env, t, lane = wp.tid()
+        if active[env] == 0:
+            return
+        # Row-major index of (bi, bj) among the blocks with bi ≤ bj.
+        bi = int(0)
+        rest = t
+        while rest >= nb - bi:
+            rest -= nb - bi
+            bi += 1
+        bj = bi + rest
+        i0 = bi * tile
+        j0 = bj * tile
+
+        n_active = pairs.env_active_count[env]
+        acc = wp.tile_zeros((tile, tile), dtype=dtype)
+        # Block-uniform trip count: `n_active` is per environment. Every lane
+        # stores into the staging tiles on every trip; see
+        # `make_tiled_hessian_block`.
+        for p0 in range(0, n_active, slots_per_block):
+            Jk = wp.tile_zeros((k_block, tile), dtype=dtype, storage="shared")
+            Gk = wp.tile_zeros((k_block, tile), dtype=dtype, storage="shared")
+            for trip in range(fill_trips):
+                idx = lane + trip * block_threads
+                if idx >= fill_slots:
+                    idx = fill_slots - 1
+                pp = idx / tile
+                c = idx - pp * tile
+                p = p0 + pp
+                live = wp.float32(1.0)
+                if p >= n_active:
+                    p = n_active - 1
+                    live = wp.float32(0.0)
+                # Columns past n are clamped for the read and multiplied out.
+                ci = i0 + c
+                live_i = live
+                if ci >= n:
+                    ci = n - 1
+                    live_i = wp.float32(0.0)
+                cj = j0 + c
+                live_j = live
+                if cj >= n:
+                    cj = n - 1
+                    live_j = wp.float32(0.0)
+                Xi = pair_jacobian_column_spans(
+                    env,
+                    p,
+                    dense_dofs[ci],
+                    pairs,
+                    span_b,
+                    span_a,
+                    dyn.body_jacobian,
+                )
+                Xj = Xi
+                if cj != ci:
+                    Xj = pair_jacobian_column_spans(
+                        env,
+                        p,
+                        dense_dofs[cj],
+                        pairs,
+                        span_b,
+                        span_a,
+                        dyn.body_jacobian,
+                    )
+                iv = wp.spatial_top(Xi) * live_i
+                iw = wp.spatial_bottom(Xi) * live_i
+                xv = wp.spatial_top(Xj) * live_j
+                xw = wp.spatial_bottom(Xj) * live_j
+                Gwv = G_wv[env, p]
+                gw = G_ww[env, p] * xw + Gwv * xv
+                gv = wp.transpose(Gwv) * xw + G_vv[env, p] * xv
+                r0 = 6 * pp
+                for k in range(3):
+                    Jk[r0 + k, c] = iv[k]
+                    Jk[r0 + 3 + k, c] = iw[k]
+                    Gk[r0 + k, c] = gv[k]
+                    Gk[r0 + 3 + k, c] = gw[k]
+            wp.tile_matmul(wp.tile_transpose(Jk), Gk, acc)
+        wp.tile_store(jgj[env], acc, offset=(i0, j0))
+
+    return hessian_products_blocked, num_blocks

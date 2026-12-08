@@ -68,11 +68,15 @@ def ls_block_dim(dof_per_env: int, pair_capacity: int) -> int:
 # Most shared memory per block the tiled assembly may request: the n x n
 # accumulator plus two k x n staging operands, in f32. Shared memory caps how
 # many blocks an SM can host; at 128 threads a block, 12.5 KB leaves room for
-# eight blocks (1024 threads) on a 100 KB SM. Wider models pack J and GJ
-# in batches of worlds. Together the two buffers use 48 S N bytes per world
-# for S slots and N DOFs. A batch fits in 128 MiB or holds a single world
-# when that world alone exceeds the budget.
+# eight blocks (1024 threads) on a 100 KB SM. Models over the budget use the
+# blocked assembly (`make_blocked_hessian_products`), which has no such limit
+# and allocates an [E, n, n] product array instead.
 HESSIAN_TILE_SHARED_BYTES = 12800
+
+# Width of one block of the product for environments too wide for one tile
+# (`make_blocked_hessian_products`).
+HESSIAN_BLOCK_TILE = 16
+HESSIAN_BLOCK_THREADS = 64
 
 
 def hessian_k_block(rows: int) -> int:

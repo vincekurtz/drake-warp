@@ -7,21 +7,21 @@ Both assemble
 where s runs over body-pair slots, J_s is a slot's 6 x n Jacobian, G_s its 6x6
 curvature, and `dof_hdiag` the diagonal curvature of the DOF constraints.
 `make_tiled_hessian_assembly` builds one world per cooperative tile, staging its
-GEMM operands in shared memory; `pack_pair_hessian_products` plus
-`hessian_from_products` is the thread-per-entry path for worlds too wide for
-that tile. `solve/sizing.py` routes a model to one or the other by dof count and
+GEMM operands in shared memory; `make_blocked_hessian_products` plus
+`hessian_from_products` is the blocked path for worlds too wide for that
+tile. `solve/sizing.py` routes a model to one or the other by dof count and
 slot count, so both paths must produce the same matrix, Jacobi row scales and
 scaled right-hand side across the routed range.
 
 Both kernels are launched directly on the pools one solver step leaves behind,
-so only the assemblies are compared. A float64 contraction of the packed
-operands is the reference for models without couplers.
+so only the assemblies are compared. A float64 contraction of the operands
+`pack_pair_hessian_products` packs from the slot topology is the reference
+for models without couplers.
 """
 
 from __future__ import annotations
 
 import unittest
-from unittest.mock import patch
 
 import newton
 import numpy as np
@@ -31,8 +31,13 @@ import fixtures
 from drake_warp import SolverDrake
 from drake_warp.math.linalg import make_padded_solve_kernels
 from drake_warp.params import DrakeParams
-from drake_warp.solve.assembly import make_tiled_hessian_assembly
+from drake_warp.solve.assembly import (
+    make_blocked_hessian_products,
+    make_tiled_hessian_assembly,
+)
 from drake_warp.solve.sizing import (
+    HESSIAN_BLOCK_THREADS,
+    HESSIAN_BLOCK_TILE,
     HESSIAN_TILE_SHARED_BYTES,
     HESSIAN_TILE_THREADS,
     device_block_dim,
@@ -201,9 +206,11 @@ def _assemble_tiled(solver, active, out) -> None:
 def _assemble_per_entry(
     solver, active, out, *, rel_shift: float = 0.0, fill: float = SENTINEL
 ):
-    """Launch pack, row scales and the thread-per-entry assembly into `out`.
+    """Launch the blocked products, row scales and per-entry assembly.
 
-    Returns the packed operands and the scaled `chol_a` it also writes, so a
+    Also packs the slot Jacobians with `pack_pair_hessian_products`, which
+    forms columns from the slot topology rather than the step's span
+    records, and returns those packed operands and the scaled `chol_a`, so a
     caller can contract the operands independently or inspect the shift.
     """
     solve = solver.convex_solve
@@ -214,6 +221,7 @@ def _assemble_per_entry(
     J_pack = wp.full((E, 6 * S, n), fill, dtype=wp.float32, device=dev)
     GJ_pack = wp.full((E, 6 * S, n), fill, dtype=wp.float32, device=dev)
     chol_a = wp.full((E, n, n), fill, dtype=wp.float32, device=dev)
+    jgj = wp.full((E, n, n), fill, dtype=wp.float32, device=dev)
     pools = (solve.pool["G_ww"], solve.pool["G_wv"], solve.pool["G_vv"])
     wp.launch(
         solve.k.pack_pair_hessian_products,
@@ -231,17 +239,34 @@ def _assemble_per_entry(
         ],
         device=dev,
     )
+    block_dim = device_block_dim(dev, HESSIAN_BLOCK_THREADS)
+    products, num_blocks = make_blocked_hessian_products(
+        n, HESSIAN_BLOCK_TILE, hessian_k_block(6 * S), block_dim
+    )
+    wp.launch_tiled(
+        products,
+        dim=(E, num_blocks),
+        inputs=[
+            active,
+            solve.slots,
+            solve.span_b,
+            solve.span_a,
+            dyn,
+            solve.dense_dofs,
+            *pools,
+            jgj,
+        ],
+        block_dim=block_dim,
+        device=dev,
+    )
     wp.launch(
         scale_and_rhs,
         dim=(E, n),
         inputs=[
-            0,
             active,
-            solve.slots.env_active_count,
             n,
             solve._a_dense(dyn),
-            J_pack,
-            GJ_pack,
+            jgj,
             solve.hdiag_dense,
             solve.grad_dense,
             out["scale"],
@@ -253,14 +278,11 @@ def _assemble_per_entry(
         solve._hessian_from_products,
         dim=(E, n, n),
         inputs=[
-            0,
             active,
-            solve.slots,
             n,
             solve.dense_dofs,
             solve._a_dense(dyn),
-            J_pack,
-            GJ_pack,
+            jgj,
             solve.hdiag_dense,
             solve.constraints.clique_payload,
             solve.constraints.row_hessian,
@@ -513,28 +535,6 @@ def test_agreement_with_a_coupler(test, device):
     )
 
 
-def test_packed_hessian_reuses_workspace(test, device):
-    model = _chain_on_ground(3, num_worlds=3, device=device)
-    # Give each environment a different contact Jacobian.
-    q = model.joint_q.numpy().reshape(3, -1)
-    q[:, -1] = (0.0, 0.25, 0.5)
-    model.joint_q.assign(q.ravel())
-    config = DrakeParams(max_rigid_contacts=48, cholesky_block_size=5)
-
-    def step():
-        return _stepped_solver(model, rigid_contact_max=144, config=config)
-
-    full = step().convex_solve
-    budget = 2 * 48 * full.num_slots * full.dof_per_env
-    with patch("drake_warp.solve.buffers._PACKED_JACOBIAN_BYTES", budget):
-        batched = step().convex_solve
-    test.assertEqual(batched.J_pack.shape[0], 2)
-    for name in ("hessian", "chol_scale", "v_flat"):
-        np.testing.assert_array_equal(
-            getattr(batched, name).numpy(), getattr(full, name).numpy()
-        )
-
-
 def test_inactive_worlds_are_left_untouched(test, device):
     """Both paths leave every output of an inactive world untouched.
 
@@ -661,12 +661,6 @@ for _case in CASES:
         devices=devices,
         case=_case,
     )
-add_function_test(
-    TestDrakeHessianAssembly,
-    "test_packed_hessian_reuses_workspace",
-    test_packed_hessian_reuses_workspace,
-    devices=get_test_devices(),
-)
 add_function_test(
     TestDrakeHessianAssembly,
     "test_both_assemblies_are_symmetric",

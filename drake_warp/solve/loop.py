@@ -521,7 +521,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
     def _solve_direction_tiled(self, dyn) -> None:
         """Assemble H, then factor and solve S H S + ε_H I, one tile per env.
 
-        Produces the same outputs as the thread-per-entry path.
+        Produces the same outputs as the blocked path.
         """
         assemble, factor_solve = self._tiled_solve
         E, n = self.num_envs, self.dense_dof
@@ -568,90 +568,77 @@ class DrakeConvexSolve(SolveBuffersMixin):
             device=self.device,
         )
 
-    def _assemble_packed_hessian(self, dyn, first_env, count):
-        """Assemble H and the scaled system for one batch of environments."""
-        n = self.dense_dof
-        wp.launch(
-            self.k.pack_pair_hessian_products,
-            dim=(count, self.num_slots, n),
-            inputs=[
-                first_env,
-                self.newton_active,
-                self.slots,
-                dyn,
-                n,
-                self.dense_dofs,
-                self.pool["G_ww"],
-                self.pool["G_wv"],
-                self.pool["G_vv"],
-                self.J_pack,
-                self.GJ_pack,
-            ],
-            device=self.device,
-        )
-
-        # The scaled entry S_ii H_ij S_jj needs both diagonal entries of H.
-        wp.launch(
-            self._hessian_scale_and_rhs,
-            dim=(count, n),
-            inputs=[
-                first_env,
-                self.newton_active,
-                self.slots.env_active_count,
-                n,
-                self._a_dense(dyn),
-                self.J_pack,
-                self.GJ_pack,
-                self.hdiag_dense,
-                self.grad_dense,
-                self.chol_scale,
-                self.chol_rhs,
-            ],
-            device=self.device,
-        )
-        wp.launch(
-            self._hessian_from_products,
-            dim=(count, n, n),
-            inputs=[
-                first_env,
-                self.newton_active,
-                self.slots,
-                n,
-                self.dense_dofs,
-                self._a_dense(dyn),
-                self.J_pack,
-                self.GJ_pack,
-                self.hdiag_dense,
-                self.constraints.clique_payload,
-                self.constraints.row_hessian,
-                self.chol_scale,
-                self.jacobi_shift,
-                self.hessian_dense,
-                self.chol_a,
-            ],
-            device=self.device,
-        )
-
     def _solve_newton_direction(self, dyn) -> None:
         """Compute Δv in every active environment, into `dv_env`.
 
         Solves (S H S + ε_H I) y = -S ∇ℓ and sets Δv = S y, or the
         diagonal fallback Δv = -S² ∇ℓ if that fails (see
         `solve/__init__.py`). The dense system uses the cooperative-tile
-        path when it fits one tile, else the thread-per-entry path with a
-        blocked Cholesky. With `compact`, the dense solution is scattered
-        to DOF order and the diagonal rows left out are solved one by one.
+        path when it fits one tile, else the blocked products, a
+        thread-per-entry pass and a blocked Cholesky. With `compact`, the
+        dense solution is scattered to DOF order and the diagonal rows left
+        out are solved one by one.
         Inactive environments are skipped on the device.
         """
         n = self.dense_dof
         if self._tiled_solve is not None:
             self._solve_direction_tiled(dyn)
         else:
-            batch = self.J_pack.shape[0]
-            for first in range(0, self.num_envs, batch):
-                self._assemble_packed_hessian(
-                    dyn, first, min(batch, self.num_envs - first)
-                )
+            products, num_blocks = self._blocked_products
+            wp.launch_tiled(
+                products,
+                dim=(self.num_envs, num_blocks),
+                inputs=[
+                    self.newton_active,
+                    self.slots,
+                    self.span_b,
+                    self.span_a,
+                    dyn,
+                    self.dense_dofs,
+                    self.pool["G_ww"],
+                    self.pool["G_wv"],
+                    self.pool["G_vv"],
+                    self.jgj,
+                ],
+                block_dim=self._blocked_block_dim,
+                device=self.device,
+            )
+
+            # The scaled entry S_ii H_ij S_jj needs both diagonal entries of H.
+            wp.launch(
+                self._hessian_scale_and_rhs,
+                dim=(self.num_envs, n),
+                inputs=[
+                    self.newton_active,
+                    n,
+                    self._a_dense(dyn),
+                    self.jgj,
+                    self.hdiag_dense,
+                    self.grad_dense,
+                    self.chol_scale,
+                    self.chol_rhs,
+                ],
+                device=self.device,
+            )
+            wp.launch(
+                self._hessian_from_products,
+                dim=(self.num_envs, n, n),
+                inputs=[
+                    self.newton_active,
+                    n,
+                    self.dense_dofs,
+                    self._a_dense(dyn),
+                    self.jgj,
+                    self.hdiag_dense,
+                    self.constraints.clique_payload,
+                    self.constraints.row_hessian,
+                    self.chol_scale,
+                    self.jacobi_shift,
+                    self.hessian_dense,
+                    self.chol_a,
+                ],
+                device=self.device,
+            )
             self.block_solver.factorize_and_solve_masked(
                 self.chol_a,
                 self.chol_rhs,

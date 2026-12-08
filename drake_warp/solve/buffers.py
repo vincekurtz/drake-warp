@@ -16,6 +16,7 @@ from drake_warp.math.linalg import (
     make_tiled_cholesky_kernel,
 )
 from drake_warp.solve.assembly import (
+    make_blocked_hessian_products,
     make_hessian_from_products,
     make_reduce_state_terms,
     make_tiled_hessian_assembly,
@@ -25,15 +26,14 @@ from drake_warp.solve.linesearch import (
     make_ls_solve_tiled,
 )
 from drake_warp.solve.sizing import (
+    HESSIAN_BLOCK_THREADS,
+    HESSIAN_BLOCK_TILE,
     HESSIAN_TILE_SHARED_BYTES,
     HESSIAN_TILE_THREADS,
     device_block_dim,
     hessian_k_block,
     ls_block_dim,
 )
-
-# Combined workspace budget for the two float32 packed Jacobians, in bytes.
-_PACKED_JACOBIAN_BYTES = 128 * 1024**2
 
 
 class SolveBuffersMixin:
@@ -89,11 +89,11 @@ class SolveBuffersMixin:
         # Σ_s J_sᵀ Γ_s over body-pair slots   [N·s or N·m·s]
         self.constraint_impulse = zeros((E, N))
         self.grad = zeros((E, N))  # ∇ℓ = A v - r - j   [N·s or N·m·s]
-        # Packed Hessian operands [batch, 6S, n]: rows 6s..6s+5 hold J_s
-        # (J_pack) and G_s J_s (GJ_pack), so Σ_s J_sᵀ G_s J_s = J_packᵀ GJ_pack.
-        # The tiled path allocates neither. Sized in `_allocate_cholesky`.
-        self.J_pack = None
-        self.GJ_pack = None
+        # Body-pair products Σ_s J_sᵀ G_s J_s [kg, kg·m, kg·m²], [E, n, n] in
+        # solve space, upper triangle only, for environments too wide for the
+        # single-tile path; the tiled path does not allocate it. Sized in
+        # `_allocate_cholesky`.
+        self.jgj = None
 
         # Costs (per env) [J]. The trial cost and its two derivatives along the
         # search line are block reductions inside `ls_solve_tiled`, not arrays.
@@ -232,8 +232,8 @@ class SolveBuffersMixin:
         # Cooperative-tile Hessian assembly and solve, for dense blocks small
         # enough to hold an n x n tile. `default_cholesky_block_size` routes
         # those to the single-tile Cholesky, so `padded_dof == dense_dof` is
-        # the condition. Wider models use the thread-per-entry assembly and the
-        # blocked walk.
+        # the condition. Wider models use the blocked products, the
+        # thread-per-entry assembly and the blocked walk.
         self._tiled_block_dim = device_block_dim(dev, HESSIAN_TILE_THREADS)
         self._chol_block_dim = device_block_dim(
             dev, single_tile_cholesky_block_dim(n)
@@ -256,13 +256,20 @@ class SolveBuffersMixin:
                 make_tiled_cholesky_kernel(n, self._chol_block_dim),
             )
         else:
-            batch = min(E, max(1, _PACKED_JACOBIAN_BYTES // max(48 * S * n, 1)))
-            self.J_pack = zeros((batch, 6 * S, n))
-            self.GJ_pack = zeros(self.J_pack.shape)
+            self.jgj = zeros((E, n, n))
+            self._blocked_block_dim = device_block_dim(
+                dev, HESSIAN_BLOCK_THREADS
+            )
+            self._blocked_products = make_blocked_hessian_products(
+                n,
+                HESSIAN_BLOCK_TILE,
+                k_block,
+                self._blocked_block_dim,
+            )
 
-        # Thread-per-entry Hessian assembly, for environments too wide for the
-        # tile. Built here rather than in the kernel table because it is
-        # specialized on the constraint set.
+        # Thread-per-entry Hessian assembly from the blocked products, for
+        # environments too wide for the tile. Built here rather than in the
+        # kernel table because it is specialized on the constraint set.
         self._hessian_from_products = make_hessian_from_products(
             self.constraints.CliquePayload,
             self.constraints.clique_hessian_entry,

@@ -278,8 +278,7 @@ def test_small_model_takes_the_tiled_path(test, device):
     test.assertEqual(n, 6)
     test.assertTrue(takes_tiled_assembly(n, solve.num_slots))
     test.assertIsNotNone(solve._tiled_solve)
-    test.assertIsNone(solve.J_pack)
-    test.assertIsNone(solve.GJ_pack)
+    test.assertIsNone(solve.jgj)
     test.assertEqual(solve.padded_dof, n)
     test.assertEqual(
         solve.ls_block_dim,
@@ -297,7 +296,7 @@ def test_small_model_takes_the_tiled_path(test, device):
 def test_padded_cholesky_tile_falls_back_to_the_per_entry_path(test, device):
     """A padded Cholesky tile drops to the per-entry assembly.
 
-    That path allocates GEMM scratch.
+    That path allocates the [E, n, n] slot-product scratch.
     """
     scene = fixtures.free_cube(
         device=device, num_worlds=2, rigid_contact_max=16
@@ -305,11 +304,10 @@ def test_padded_cholesky_tile_falls_back_to_the_per_entry_path(test, device):
     config = replace(DrakeParams(), max_rigid_contacts=8, cholesky_block_size=4)
     solver = SolverDrake(scene.newton_model, config=config)
     solve = solver.convex_solve
-    n, S = solve.dof_per_env, solve.num_slots
+    n = solve.dof_per_env
     test.assertGreater(solve.padded_dof, n)
     test.assertIsNone(solve._tiled_solve)
-    test.assertEqual(solve.J_pack.shape, (2, 6 * S, n))
-    test.assertEqual(solve.GJ_pack.shape, (2, 6 * S, n))
+    test.assertEqual(solve.jgj.shape, (2, n, n))
 
 
 devices = get_test_devices()

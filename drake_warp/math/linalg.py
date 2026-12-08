@@ -67,13 +67,10 @@ def make_padded_solve_kernels(dtype=wp.float32):
 
     @wp.kernel(module="unique")
     def _hessian_scale_and_rhs(
-        first_env: int,
         active: wp.array[int],
-        env_active_patch_count: wp.array[int],
         active_size: int,
         a_env: wp.array3d[dtype],
-        J_pack: wp.array3d[dtype],
-        GJ_pack: wp.array3d[dtype],
+        jgj: wp.array3d[dtype],
         dof_hdiag: wp.array2d[dtype],
         grad: wp.array2d[dtype],
         scale: wp.array2d[dtype],
@@ -81,24 +78,17 @@ def make_padded_solve_kernels(dtype=wp.float32):
     ):
         """Compute S_ii = H_ii^(-1/2) and rhs_i = -S_ii ∇ℓ_i for active envs.
 
-        One thread per (env, i). H_ii = A_ii + Σ_r J_ri (G J)_ri + (DOF
-        constraint diagonal)_i, using the body-pair rows `J_pack` and
-        `GJ_pack` of the active slots. Recomputing the diagonal here is cheap
-        and avoids a pass over the full assembled matrix.
+        One thread per (env, i). H_ii = A_ii + `jgj`_ii + (DOF constraint
+        diagonal)_i, where `jgj` holds the body-pair products Σ_s J_sᵀ G_s J_s.
         """
-        batch_env, i = wp.tid()
-        env = first_env + batch_env
+        env, i = wp.tid()
         if i >= active_size:
             return
         if active[env] == 0:
             # A converged world's Hessian is not rewritten this iteration, so
             # its row keeps its value.
             return
-        h = a_env[env, i, i]
-        num_rows = 6 * env_active_patch_count[env]
-        for r in range(num_rows):
-            h += J_pack[batch_env, r, i] * GJ_pack[batch_env, r, i]
-        h += dof_hdiag[env, i]
+        h = a_env[env, i, i] + jgj[env, i, i] + dof_hdiag[env, i]
         si = _row_scale(h)
         scale[env, i] = si
         rhs[env, i, 0] = -grad[env, i] * si
