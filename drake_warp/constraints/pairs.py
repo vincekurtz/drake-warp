@@ -168,6 +168,118 @@ def pair_jacobian_column(
     return wp.spatial_vector(xv, xw)
 
 
+# -- Slot span records ------------------------------------------------
+
+
+@wp.func
+def _body_span(dyn: DynamicsResult, body: int) -> wp.vec4i:
+    """(start, cols, src, stride) of a body's constraint Jacobian view.
+
+    The body's nonzero columns are DOFs [start, start + cols); column k is
+    at `body_jacobian[src + (k - start)·stride]`. A body whose Jacobian is
+    the identity has stride -1 and reads its impulse directly.
+    """
+    start = dyn.body_local_dof_start[body]
+    cols = dyn.body_cols[body]
+    if has_identity_jacobian(dyn, body):
+        return wp.vec4i(start, cols, 0, -1)
+    return wp.vec4i(
+        start, cols, dyn.body_src_row_start[body], dyn.body_col_stride[body]
+    )
+
+
+@wp.kernel
+def slot_spans(
+    pairs: BodyPairSlots,
+    dyn: DynamicsResult,
+    span_b: wp.array2d[wp.vec4i],
+    span_a: wp.array2d[wp.vec4i],
+):
+    """One thread per (env, slot): its bodies' Jacobian spans for this step.
+
+    Writes `_body_span` of B to `span_b` and of A to `span_a`, or zeros
+    (no columns) for an inactive slot and an anchored A. Slot topology and
+    the Jacobian layout are fixed within a step, so the per-DOF gradient
+    rows read these records instead of each slot's topology and layout.
+    """
+    env, p = wp.tid()
+    if p >= pairs.num_slots:
+        return
+    none = wp.vec4i(0, 0, 0, 0)
+    span_b[env, p] = none
+    span_a[env, p] = none
+    if pairs.active[env, p] == 0:
+        return
+    B = pairs.bodies_per_env
+    span_b[env, p] = _body_span(dyn, env * B + pairs.body_b_local[env, p])
+    lbA = pairs.body_a_local[env, p]
+    if lbA >= 0:
+        span_a[env, p] = _body_span(dyn, env * B + lbA)
+
+
+@wp.func
+def _span_column(
+    body_jac: wp.array[wp.float32], span: wp.vec4i, col: int
+) -> wp.spatial_vector:
+    """Column `col` of a body Jacobian given its `_body_span` record."""
+    zero = wp.spatial_vector(
+        wp.float32(0.0),
+        wp.float32(0.0),
+        wp.float32(0.0),
+        wp.float32(0.0),
+        wp.float32(0.0),
+        wp.float32(0.0),
+    )
+    k = col - span[0]
+    if k < 0 or k >= span[1]:
+        return zero
+    if span[3] < 0:
+        # Identity Jacobian: column k is the k-th unit spatial vector.
+        x = zero
+        x[k] = wp.float32(1.0)
+        return x
+    base = span[2] + k * span[3]
+    return wp.spatial_vector(
+        body_jac[base + 0],
+        body_jac[base + 1],
+        body_jac[base + 2],
+        body_jac[base + 3],
+        body_jac[base + 4],
+        body_jac[base + 5],
+    )
+
+
+@wp.func
+def pair_jacobian_column_spans(
+    env: int,
+    slot: int,
+    col: int,
+    pairs: BodyPairSlots,
+    span_b: wp.array2d[wp.vec4i],
+    span_a: wp.array2d[wp.vec4i],
+    body_jac: wp.array[wp.float32],
+) -> wp.spatial_vector:
+    """`pair_jacobian_column` from the step's `slot_spans` records.
+
+    Equal to it, but reads each body's span from its record instead of the
+    slot topology and Jacobian layout.
+    """
+    XB = _span_column(body_jac, span_b[env, slot], col)
+    xv = wp.spatial_top(XB)
+    xw = wp.spatial_bottom(XB)
+    ra = span_a[env, slot]
+    # The offset is read only where A has a column here, as in
+    # `pair_jacobian_column`; it is stale for an anchored A.
+    if col >= ra[0] and col < ra[0] + ra[1]:
+        XA = _span_column(body_jac, ra, col)
+        aw = wp.spatial_bottom(XA)
+        xw = xw - aw
+        xv = xv - (
+            wp.spatial_top(XA) + wp.cross(aw, pairs.p_AcmBcm_W[env, slot])
+        )
+    return wp.spatial_vector(xv, xw)
+
+
 # -- Body spatial velocities ------------------------------------------
 
 
@@ -372,5 +484,7 @@ __all__ = [
     "advance_body_velocities",
     "body_spatial_velocities",
     "pair_jacobian_column",
+    "pair_jacobian_column_spans",
     "pair_relative_velocities",
+    "slot_spans",
 ]

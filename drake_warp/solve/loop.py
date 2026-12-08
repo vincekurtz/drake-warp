@@ -266,6 +266,12 @@ class DrakeConvexSolve(SolveBuffersMixin):
             inputs=[N, dyn, self.d_scale, self.a_inv_diag],
             device=self.device,
         )
+        wp.launch(
+            self.k.slot_spans,
+            dim=(E, self.num_slots),
+            inputs=[self.slots, dyn, self.span_b, self.span_a],
+            device=self.device,
+        )
 
         self._build_dof_constraints(
             joint_target_q,
@@ -395,6 +401,8 @@ class DrakeConvexSolve(SolveBuffersMixin):
             inputs=[
                 active,
                 self.slots,
+                self.span_b,
+                self.span_a,
                 dyn,
                 self.dof_per_env,
                 float(dt),
@@ -492,6 +500,8 @@ class DrakeConvexSolve(SolveBuffersMixin):
             inputs=[
                 self.newton_active,
                 self.slots,
+                self.span_b,
+                self.span_a,
                 dyn,
                 self.dof_per_env,
                 self.pool["G_ww"],

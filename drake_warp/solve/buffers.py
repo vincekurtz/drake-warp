@@ -59,6 +59,10 @@ class SolveBuffersMixin:
         self.dv_env = self.dv_flat.reshape((E, N))
         self.r_env = zeros((E, N))  # r = A v_n - h k   [N·s or N·m·s]
 
+        # Each slot's body Jacobian spans for this step (`slot_spans`), [E, S].
+        self.span_b = wp.zeros((E, S), dtype=wp.vec4i, device=dev)
+        self.span_a = wp.zeros((E, S), dtype=wp.vec4i, device=dev)
+
         # Body spatial velocities at each COM, in W [m/s; rad/s].
         self.V_WBcm_W = zeros(B, dtype=sspatial)  # J_B v_k + b_B
         self.delta_V_WBcm_W = zeros(B, dtype=sspatial)  # J_B Δv

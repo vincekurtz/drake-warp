@@ -173,6 +173,8 @@ def _assemble_tiled(solver, active, out) -> None:
         inputs=[
             active,
             solve.slots,
+            solve.span_b,
+            solve.span_a,
             dyn,
             N,
             solve.pool["G_ww"],

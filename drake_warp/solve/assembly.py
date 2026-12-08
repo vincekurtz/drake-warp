@@ -16,12 +16,15 @@ from functools import cache
 
 import warp as wp
 
-from drake_warp.constraints.pairs import BodyPairSlots, pair_jacobian_column
+from drake_warp.constraints.pairs import (
+    BodyPairSlots,
+    pair_jacobian_column,
+    pair_jacobian_column_spans,
+)
 from drake_warp.dynamics.stage import (
     DynamicsResult,
     dynamics_diag,
     dynamics_row_dot,
-    has_identity_jacobian,
 )
 from drake_warp.solve.status import SolveStatus
 
@@ -321,6 +324,8 @@ def make_assemble_gradient_terms(Payload, dof_terms, clique_grad):
     def assemble_gradient_terms(
         active: wp.array[int],
         pairs: BodyPairSlots,
+        span_b: wp.array2d[wp.vec4i],
+        span_a: wp.array2d[wp.vec4i],
         dyn: DynamicsResult,
         dof_per_env: int,
         dt: wp.float32,
@@ -359,60 +364,36 @@ def make_assemble_gradient_terms(Payload, dof_terms, clique_grad):
         if active[env] == 0:
             return
 
-        num_slots = pairs.env_active_count[env]
-        bodies_per_env = pairs.bodies_per_env
-        slot_active = pairs.active
-        body_b_local = pairs.body_b_local
-        body_a_local = pairs.body_a_local
         body_jac = dyn.body_jacobian
-        body_src_row_start = dyn.body_src_row_start
-        body_local_dof_start = dyn.body_local_dof_start
-        body_cols = dyn.body_cols
-        body_col_stride = dyn.body_col_stride
 
         # 1. Body-pair impulse JᵀΓ over the potentially active prefix.
         # The set places fixed closure rows first and compacted contact last.
+        # `span_b` and `span_a` hold each slot's Jacobian spans for this step
+        # (`slot_spans`); an inactive slot or anchored A has no columns.
         impulse = wp.float32(0.0)
-        for p in range(num_slots):
-            if slot_active[env, p] == 0:
-                continue
-
-            lbB = body_b_local[env, p]
-            bB = env * bodies_per_env + lbB
-            startB = body_local_dof_start[bB]
-            colsB = body_cols[bB]
-            if i >= startB and i < startB + colsB:
+        for p in range(pairs.env_active_count[env]):
+            rb = span_b[env, p]
+            if i >= rb[0] and i < rb[0] + rb[1]:
                 Gamma = Gamma_BBcm_W[env, p]
-                if has_identity_jacobian(dyn, bB):
-                    impulse += Gamma[i - startB]
+                if rb[3] < 0:
+                    impulse += Gamma[i - rb[0]]
                 else:
-                    base = (
-                        body_src_row_start[bB]
-                        + (i - startB) * body_col_stride[bB]
-                    )
+                    base = rb[2] + (i - rb[0]) * rb[3]
                     acc = wp.float32(0.0)
                     for r in range(6):
                         acc += body_jac[base + r] * Gamma[r]
                     impulse += acc
-
-            lbA = body_a_local[env, p]
-            if lbA >= 0:
-                bA = env * bodies_per_env + lbA
-                startA = body_local_dof_start[bA]
-                colsA = body_cols[bA]
-                if i >= startA and i < startA + colsA:
-                    Gs = minus_Gamma_AAcm_W[env, p]
-                    if has_identity_jacobian(dyn, bA):
-                        impulse -= Gs[i - startA]
-                    else:
-                        base = (
-                            body_src_row_start[bA]
-                            + (i - startA) * body_col_stride[bA]
-                        )
-                        acc = wp.float32(0.0)
-                        for r in range(6):
-                            acc += body_jac[base + r] * Gs[r]
-                        impulse -= acc
+            ra = span_a[env, p]
+            if i >= ra[0] and i < ra[0] + ra[1]:
+                Gs = minus_Gamma_AAcm_W[env, p]
+                if ra[3] < 0:
+                    impulse -= Gs[i - ra[0]]
+                else:
+                    base = ra[2] + (i - ra[0]) * ra[3]
+                    acc = wp.float32(0.0)
+                    for r in range(6):
+                        acc += body_jac[base + r] * Gs[r]
+                    impulse -= acc
         constraint_impulse[env, i] = impulse
 
         # 2. Dof-space constraint terms: every registered DOF constraint's share
@@ -636,6 +617,8 @@ def make_tiled_hessian_assembly(
     def hessian_assemble_tiled(
         active: wp.array[int],
         pairs: BodyPairSlots,
+        span_b: wp.array2d[wp.vec4i],
+        span_a: wp.array2d[wp.vec4i],
         dyn: DynamicsResult,
         dof_per_env: int,
         G_ww: wp.array2d[wp.mat33],
@@ -685,7 +668,9 @@ def make_tiled_hessian_assembly(
                     # Clamped so the reads below stay in bounds; multiplied out.
                     p = n_active - 1
                     live = wp.float32(0.0)
-                X = pair_jacobian_column(env, p, c, pairs, dyn)
+                X = pair_jacobian_column_spans(
+                    env, p, c, pairs, span_b, span_a, dyn.body_jacobian
+                )
                 xv = wp.spatial_top(X) * live
                 xw = wp.spatial_bottom(X) * live
                 Gwv = G_wv[env, p]
