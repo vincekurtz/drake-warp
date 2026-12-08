@@ -941,6 +941,10 @@ def test_the_packed_contraction_matches_the_dense_accumulation(test, device):
 
     solve.newton_active.fill_(1)
     solve._solve_newton_direction(dyn)
+    # The dense system leaves the closure placeholders out; copy its H into
+    # DOF order, as `DrakeSolveResult.hessian` does on access.
+    test.assertTrue(solve.compact)
+    solve._fill_hessian()
     wp.synchronize_device(device)
 
     scale = np.abs(H_dense).max()
@@ -1014,8 +1018,10 @@ def test_dummy_dofs_solved_apart_match_a_fully_dense_solve(test, device, scene):
         rtol=0.0,
         atol=1e-4,
     )
-    H_split = solve.hessian.numpy()
-    H_dense = dense.convex_solve.hessian.numpy()
+    # The split solve keeps H in its own order and fills the DOF-ordered
+    # result on access.
+    H_split = split.last_solve_result.hessian.numpy()
+    H_dense = dense.last_solve_result.hessian.numpy()
     np.testing.assert_allclose(
         H_split, H_dense, rtol=1e-4, atol=1e-5 * np.abs(H_dense).max()
     )

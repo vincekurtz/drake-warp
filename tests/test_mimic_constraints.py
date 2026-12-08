@@ -289,7 +289,7 @@ def test_hessian_carries_the_coupler_block(test, device, block_size, path):
 
     _roll(model, solver, 1, q=[0.01, 0.03])
 
-    hessian = solve.hessian.numpy()[0]
+    hessian = solver.last_solve_result.hessian.numpy()[0]
     a_env = solver.last_dynamics_result.dynamics_matrix_env.numpy()[0]
     follower = int(solve.constraints["couplers"].data.dof_follower.numpy()[0])
     leader = int(solve.constraints["couplers"].data.dof_leader.numpy()[0])

@@ -7,7 +7,8 @@ captured in a graph; outside capture, Warp runs it as a host loop. See
 `solve/__init__.py` for the notation.
 """
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 import numpy as np
 import warp as wp
@@ -53,10 +54,8 @@ class DrakeSolveResult:
     #: r = A v_n - h k, the momentum input of the solve, [E, N]
     #: [N·s or N·m·s].
     r_env: wp.array
-    #: Last assembled H, [E, N, N] [kg, kg·m, or kg·m²], evaluated at the
-    #: iterate `hessian_iteration` (before that iteration's step), not at the
-    #: final v. Unspecified where `hessian_iteration` is -1.
-    hessian: wp.array
+    #: Storage of `hessian`; read it through that property.
+    _hessian: wp.array
     #: int [E]: zero-based index of the iterate at which `hessian` was
     #: assembled (the initial guess is 0); -1 if none was assembled.
     hessian_iteration: wp.array
@@ -82,6 +81,23 @@ class DrakeSolveResult:
     #: Per-contact impulse on B by A at contact point C, expressed in W,
     #: [E, C] [N·s], for C contacts per environment. None if not provided.
     pair_gamma_W: wp.array | None = None
+    #: Fills `_hessian` from the dense system's H; None when they alias.
+    _fill_hessian: Callable[[], None] | None = field(default=None, repr=False)
+
+    @property
+    def hessian(self) -> wp.array:
+        """Last assembled H, [E, N, N] [kg, kg·m, or kg·m²].
+
+        Evaluated at the iterate `hessian_iteration` (before that
+        iteration's step), not at the final v. Unspecified where
+        `hessian_iteration` is -1. When the dense Newton system leaves DOFs
+        out, the solve keeps H only in its own order, and each access copies
+        it into this DOF-ordered array (a launch on the solver's device;
+        do not access it during graph capture).
+        """
+        if self._fill_hessian is not None:
+            self._fill_hessian()
+        return self._hessian
 
 
 class DrakeConvexSolve(SolveBuffersMixin):
@@ -330,20 +346,13 @@ class DrakeConvexSolve(SolveBuffersMixin):
             ls_tolerance=float(ls_tolerance),
             max_ls_iterations=int(max_ls_iterations),
         )
-        if self.compact:
-            wp.launch(
-                self.k.scatter_dense_hessian,
-                dim=(E, self.dense_dof, self.dense_dof),
-                inputs=[self.dense_dofs, self.hessian_dense, self.hessian],
-                device=self.device,
-            )
-
         return DrakeSolveResult(
             v_env=self.v_env,
             v_flat=self.v_flat,
             grad=self.grad,
             r_env=self.r_env,
-            hessian=self.hessian,
+            _hessian=self.hessian,
+            _fill_hessian=self._fill_hessian if self.compact else None,
             hessian_iteration=self.hessian_iteration,
             constraint_impulse=self.constraint_impulse,
             momentum_cost=self.momentum_cost,
@@ -694,6 +703,19 @@ class DrakeConvexSolve(SolveBuffersMixin):
                 ],
                 device=self.device,
             )
+
+    def _fill_hessian(self) -> None:
+        """Copy the dense system's H into the DOF-ordered `hessian`.
+
+        A placeholder DOF's diagonal is written there by
+        `scatter_direction`; its other entries stay zero.
+        """
+        wp.launch(
+            self.k.scatter_dense_hessian,
+            dim=(self.num_envs, self.dense_dof, self.dense_dof),
+            inputs=[self.dense_dofs, self.hessian_dense, self.hessian],
+            device=self.device,
+        )
 
     def _a_dense(self, dyn):
         """A in solve space: the gathered copy, or A itself if not compact."""
