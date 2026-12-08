@@ -74,7 +74,8 @@ def _create_single_tile_cholesky_factor_solve_masked(n: int, dtype=wp.float32):
 
         A_tile = wp.tile_load(A[env], shape=(n, n), storage="shared")
         L_tile = wp.tile_cholesky(A_tile)
-        wp.tile_store(L[env], L_tile)
+        if L:
+            wp.tile_store(L[env], L_tile)
 
         rhs = wp.tile_load(b[env], shape=(n,))
         sol = wp.tile_cholesky_solve(L_tile, rhs)
@@ -333,6 +334,8 @@ class BlockCholeskySolverBatched:
         block_size: Tile width.
         device: Warp device.
         dtype: Matrix element type.
+        store_factor: Retain L after a single-tile solve. Blocked solves
+            always use L as workspace.
     """
 
     def __init__(
@@ -342,6 +345,8 @@ class BlockCholeskySolverBatched:
         block_size: int = 16,
         device=None,
         dtype=wp.float32,
+        *,
+        store_factor: bool = True,
     ):
         max_num_equations = (
             (max_num_equations + block_size - 1) // block_size
@@ -375,15 +380,17 @@ class BlockCholeskySolverBatched:
             # sum of its tile operations; 128 lanes shorten each.
             self.num_threads_per_block = 128
 
-        self.L = wp.zeros(
-            shape=(
-                self.batch_size,
-                self.max_num_equations,
-                self.max_num_equations,
-            ),
-            dtype=self.dtype,
-            device=self.device,
-        )
+        self.L = None
+        if store_factor or self.single_tile_factor_solve_masked is None:
+            self.L = wp.zeros(
+                shape=(
+                    self.batch_size,
+                    self.max_num_equations,
+                    self.max_num_equations,
+                ),
+                dtype=self.dtype,
+                device=self.device,
+            )
         self.y = wp.zeros(
             shape=(self.batch_size, self.max_num_equations, 1),
             dtype=self.dtype,
@@ -399,7 +406,9 @@ class BlockCholeskySolverBatched:
     def factorize_and_solve_masked(
         self, A, rhs, result, num_active_equations: int, env_active
     ):
-        """Factor A = L Lᵀ into `self.L` and solve L Lᵀ `result` = `rhs`.
+        """Factor A = L Lᵀ and solve L Lᵀ `result` = `rhs`.
+
+        If allocated, `self.L` retains the factor.
 
         Worlds whose `env_active` flag is 0 are skipped.
         """

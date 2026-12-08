@@ -198,6 +198,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
             max_num_equations=self.dense_dof,
             batch_size=self.num_envs,
             block_size=int(block_size),
+            store_factor=False,
             device=self.device,
             dtype=wp.float32,
         )
@@ -586,7 +587,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
                 self.chol_scale,
                 self.chol_rhs.reshape((E, n)),
                 self.jacobi_shift,
-                self.block_solver.L,
+                None,  # The direction solve consumes the factor on chip.
                 self.chol_x.reshape((E, n)),
                 self.chol_usable,
             ],

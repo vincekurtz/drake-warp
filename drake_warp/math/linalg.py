@@ -191,9 +191,9 @@ def make_tiled_cholesky_kernel(n: int, block_threads: int, dtype=wp.float32):
 
     The kernel runs one tile block of `block_threads` lanes per active world.
     It forms S H S + ε_H I from `hessian` and `scale` (ε_H = `rel_shift`),
-    factors it into `L`, solves for y in `x` given rhs = -S ∇ℓ, and sets
-    `usable` as `_flag_usable_solution` does. Launch with the same
-    `block_threads`.
+    solves for y in `x` given rhs = -S ∇ℓ, and sets `usable` as
+    `_flag_usable_solution` does. When supplied, `L` receives the Cholesky
+    factor. Launch with the same `block_threads`.
     """
 
     @wp.kernel(module="unique")
@@ -226,7 +226,8 @@ def make_tiled_cholesky_kernel(n: int, block_threads: int, dtype=wp.float32):
         A = wp.tile_diag_add(A, wp.tile_ones(shape=n, dtype=dtype) * rel_shift)
 
         Lt = wp.tile_cholesky(A)
-        wp.tile_store(L[env], Lt)
+        if L:
+            wp.tile_store(L[env], Lt)
         wp.tile_store(
             x[env], wp.tile_cholesky_solve(Lt, wp.tile_load(rhs[env], shape=n))
         )

@@ -620,7 +620,7 @@ def test_the_solver_uses_the_shift_it_was_configured_with(test, device):
     """Both paths factor with the configured `hessian_jacobi_shift`.
 
     On the per-entry path the shifted diagonal is read from `chol_a`; on the
-    tiled path it is checked through the stored factor L Lᵀ = S H S + εI.
+    tiled path the computed direction solves (S H S + εI) x = rhs.
     """
     eps = 0.125
     # Three links are n=8 dofs; a Cholesky block of 5 pads that to 10, which
@@ -641,11 +641,12 @@ def test_the_solver_uses_the_shift_it_was_configured_with(test, device):
         scale = solve.chol_scale.numpy()[0, :n].astype(np.float64)
         scaled = scale[:, None] * hessian * scale[None, :] + eps * np.eye(n)
         if tiled:
-            factor = np.tril(
-                solve.block_solver.L.numpy()[0, :n, :n].astype(np.float64)
-            )
+            test.assertIsNone(solve.block_solver.L)
+            rhs = solve.chol_rhs.numpy()[0, :n, 0]
+            x = solve.chol_x.numpy()[0, :n, 0]
+            test.assertGreater(np.linalg.norm(rhs), 0.0)
             np.testing.assert_allclose(
-                factor @ factor.T, scaled, rtol=1e-4, atol=1e-5
+                x, np.linalg.solve(scaled, rhs), rtol=1e-4, atol=1e-5
             )
         else:
             np.testing.assert_allclose(
