@@ -53,7 +53,7 @@ def compute_scale(
     d_scale: wp.array2d[wp.float32],
     a_inv_diag: wp.array2d[wp.float32],
 ):
-    """One thread per env: D = diag(A)^(-1/2) and diag(A)⁻¹.
+    """One thread per (env, DOF): D = diag(A)^(-1/2) and diag(A)⁻¹.
 
     Writes `d_scale[env, i] = 1/sqrt(A_ii)` [1/sqrt(kg) or 1/sqrt(kg·m²)] and
     `a_inv_diag[env, i] = 1/A_ii` [1/kg or 1/(kg·m²)], with A_ii clamped
@@ -61,13 +61,12 @@ def compute_scale(
     serves every convergence test. 1/A_ii is the inverse-inertia weight w of
     the near-rigid DOF rows.
     """
-    env = wp.tid()
-    for i in range(dof_per_env):
-        aii = dynamics_diag(dyn, env, dof_per_env, i)
-        aii = max(aii, wp.float32(1.0e-20))
-        di = wp.float32(1.0) / wp.sqrt(aii)
-        d_scale[env, i] = di
-        a_inv_diag[env, i] = di * di
+    env, i = wp.tid()
+    aii = dynamics_diag(dyn, env, dof_per_env, i)
+    aii = max(aii, wp.float32(1.0e-20))
+    di = wp.float32(1.0) / wp.sqrt(aii)
+    d_scale[env, i] = di
+    a_inv_diag[env, i] = di * di
 
 
 @wp.kernel(module="unique")
@@ -104,17 +103,46 @@ _STEP_FLOOR_ULPS = 8.0
 _FLOAT32_EPS = 1.1920929e-7
 
 
-@wp.kernel(module="unique")
-def update_active_conditional(
-    dof_per_env: int,
-    max_iterations: int,
-    closing_an_iteration: int,
-    tolerance: wp.float32,
+#: The five squared norms the convergence test reads, per environment:
+#: ‖D ∇ℓ‖², ‖D r‖², ‖D A v‖², ‖D j‖² and ‖D⁻¹ 1‖² [J or kg-weighted].
+ConvergenceSums = wp.types.vector(length=5, dtype=wp.float32)
+
+
+@wp.func
+def convergence_terms(
+    env: int,
+    i: int,
     d_scale: wp.array2d[wp.float32],
     grad: wp.array2d[wp.float32],
     r_env: wp.array2d[wp.float32],
     constraint_impulse: wp.array2d[wp.float32],
     dof_impulse: wp.array2d[wp.float32],
+) -> ConvergenceSums:
+    """DOF i's share of each of the five `ConvergenceSums`.
+
+    j = `constraint_impulse + dof_impulse`; A v is not stored and is
+    recovered as ∇ℓ + r + j, since ∇ℓ = A v - r - j.
+    """
+    di = d_scale[env, i]
+    gi = grad[env, i]
+    ri = r_env[env, i]
+    ji = constraint_impulse[env, i] + dof_impulse[env, i]
+    pi = gi + ri + ji
+    return ConvergenceSums(
+        di * gi * di * gi,
+        di * ri * di * ri,
+        di * pi * di * pi,
+        di * ji * di * ji,
+        wp.float32(1.0) / (di * di),
+    )
+
+
+@wp.kernel(module="unique")
+def update_active_conditional(
+    max_iterations: int,
+    closing_an_iteration: int,
+    tolerance: wp.float32,
+    conv_sums: wp.array[ConvergenceSums],
     alpha: wp.array[wp.float32],
     dell0: wp.array[wp.float32],
     step_norm_sq: wp.array[wp.float32],
@@ -145,6 +173,10 @@ def update_active_conditional(
     terms while its curvature keeps the step small, and a threshold scaled
     by that impulse would stop early.
 
+    The squared norms come from `conv_sums` (see `convergence_terms`),
+    reduced over the environment's DOFs by `reduce_state_terms` at the
+    current iterate.
+
     The environment is deactivated, with a `SolveStatus` in `ls_status`, on
     convergence (CONVERGED), when the last search returned α ≤ 0 or a
     non-descent direction (REJECTED_DIRECTION, unless a search error was
@@ -170,23 +202,12 @@ def update_active_conditional(
         ls_iterations_total[env] = ls_iterations_total[env] + ls_iterations[env]
 
     k = iterations_env[env]
-    gnorm_sq = wp.float32(0.0)
-    rnorm_sq = wp.float32(0.0)
-    pnorm_sq = wp.float32(0.0)
-    jnorm_sq = wp.float32(0.0)
-    unit_sq = wp.float32(0.0)
-    for i in range(dof_per_env):
-        di = d_scale[env, i]
-        gi = grad[env, i]
-        ri = r_env[env, i]
-        ji = constraint_impulse[env, i] + dof_impulse[env, i]
-        # `A v` is not stored; the gradient is `A v - r - j`.
-        pi = gi + ri + ji
-        gnorm_sq += di * gi * di * gi
-        rnorm_sq += di * ri * di * ri
-        pnorm_sq += di * pi * di * pi
-        jnorm_sq += di * ji * di * ji
-        unit_sq += wp.float32(1.0) / (di * di)
+    sums = conv_sums[env]
+    gnorm_sq = sums[0]
+    rnorm_sq = sums[1]
+    pnorm_sq = sums[2]
+    jnorm_sq = sums[3]
+    unit_sq = sums[4]
     momentum = wp.sqrt(wp.max(rnorm_sq, pnorm_sq))
     scale = wp.max(momentum, wp.sqrt(jnorm_sq))
     unit = wp.sqrt(unit_sq)
@@ -540,7 +561,7 @@ def make_assemble_gradient_terms(Payload, dof_terms, clique_grad):
 
 @cache
 def make_reduce_state_terms(block_dim: int):
-    """Build the per-env cost and step-norm reduction for one block width.
+    """Build the per-env cost, step-norm and convergence-norm reduction.
 
     The summation order depends only on `block_dim`, so results are bitwise
     reproducible regardless of scheduling.
@@ -563,21 +584,32 @@ def make_reduce_state_terms(block_dim: int):
         momentum_cost: wp.array[wp.float32],
         cost_c: wp.array[wp.float32],
         step_norm_sq: wp.array[wp.float32],
+        grad: wp.array2d[wp.float32],
+        r_env: wp.array2d[wp.float32],
+        constraint_impulse: wp.array2d[wp.float32],
+        dof_impulse: wp.array2d[wp.float32],
+        conv_sums: wp.array[ConvergenceSums],
     ):
-        """One block per env: reduce the costs and the last step's norm.
+        """One block per env: reduce the costs, step norm and norm sums.
 
         Writes `momentum_cost` = ½ vᵀA v - rᵀv [J], `cost_c` = Σ_c ℓ_c [J]
-        (DOF terms plus active slot costs), and `step_norm_sq` =
-        ‖D⁻¹ α Δv‖² [J]. Before the first line search (`after_line_search`
-        = 0) the step norm is zero. Inactive environments keep their values.
+        (DOF terms plus active slot costs), `step_norm_sq` =
+        ‖D⁻¹ α Δv‖² [J], and the `conv_sums` that
+        `update_active_conditional` reads. Before the first line search
+        (`after_line_search` = 0) the step norm is zero. Inactive
+        environments keep their values.
         """
         env, lane = wp.tid()
         # Block-uniform: the whole block leaves together.
         if active[env] == 0:
             return
         acc = vec4(0.0, 0.0, 0.0, 0.0)
+        conv = ConvergenceSums()
         a = alpha[env]
         for i in range(lane, dof_per_env, T):
+            conv += convergence_terms(
+                env, i, d_scale, grad, r_env, constraint_impulse, dof_impulse
+            )
             step = wp.float32(0.0)
             if after_line_search != 0:
                 step = a * dv[env, i] / d_scale[env, i]
@@ -598,10 +630,14 @@ def make_reduce_state_terms(block_dim: int):
         t = wp.tile_zeros((T,), dtype=vec4, storage="shared")
         t[lane] = acc
         red = wp.tile_extract(wp.tile_sum(t), 0)
+        tc = wp.tile_zeros((T,), dtype=ConvergenceSums, storage="shared")
+        tc[lane] = conv
+        conv_red = wp.tile_extract(wp.tile_sum(tc), 0)
         if lane == 0:
             momentum_cost[env] = red[0]
             cost_c[env] = red[1] + red[2]
             step_norm_sq[env] = red[3]
+            conv_sums[env] = conv_red
 
     return reduce_state_terms
 

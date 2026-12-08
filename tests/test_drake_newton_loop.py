@@ -24,7 +24,10 @@ import warp as wp
 import fixtures
 from drake_warp import SolverDrake, SolveStatus
 from drake_warp.params import DrakeParams
-from drake_warp.solve.assembly import update_active_conditional
+from drake_warp.solve.assembly import (
+    ConvergenceSums,
+    update_active_conditional,
+)
 from unittest_utils import add_function_test, get_test_devices
 
 
@@ -62,11 +65,24 @@ def _launch_update_active(
             device=device,
         )
 
-    grad = mat("grad")
-    r_env = mat("r")
-    constraint_impulse = mat("j")
-    dof_impulse = wp.zeros((E, N), dtype=wp.float32, device=device)
-    d_scale = wp.full((E, N), 1.0, dtype=wp.float32, device=device)
+    # The squared norms `reduce_state_terms` would reduce, with D = I and
+    # no DOF-constraint impulse: ‖∇ℓ‖², ‖r‖², ‖∇ℓ + r + j‖², ‖j‖², N.
+    grad = mat("grad").numpy().astype(np.float64)
+    r = mat("r").numpy().astype(np.float64)
+    j = mat("j").numpy().astype(np.float64)
+    sums = np.stack(
+        [
+            (grad**2).sum(1),
+            (r**2).sum(1),
+            ((grad + r + j) ** 2).sum(1),
+            (j**2).sum(1),
+            np.full(E, N, dtype=np.float64),
+        ],
+        axis=1,
+    )
+    conv_sums = wp.array(
+        sums.astype(np.float32), dtype=ConvergenceSums, device=device
+    )
     alpha = wp.array(col("alpha"), dtype=wp.float32, device=device)
     dell0 = wp.array(col("dell0"), dtype=wp.float32, device=device)
     step_norm_sq = wp.array(
@@ -92,15 +108,10 @@ def _launch_update_active(
         update_active_conditional,
         dim=E,
         inputs=[
-            N,
             int(max_iterations),
             int(closing),
             float(tol),
-            d_scale,
-            grad,
-            r_env,
-            constraint_impulse,
-            dof_impulse,
+            conv_sums,
             alpha,
             dell0,
             step_norm_sq,

@@ -16,6 +16,7 @@ from drake_warp.math.linalg import (
     make_tiled_cholesky_kernel,
 )
 from drake_warp.solve.assembly import (
+    ConvergenceSums,
     make_blocked_hessian_products,
     make_hessian_from_products,
     make_reduce_state_terms,
@@ -124,6 +125,8 @@ class SolveBuffersMixin:
         self.d_scale = zeros((E, N))  # D_ii = 1/sqrt(A_ii)
         self.scaled_tolerance = zeros(E)  # θ   [sqrt(J)]
         self.step_norm_sq = zeros(E)  # ‖D⁻¹ α Δv‖² of the last step   [J]
+        # The convergence test's squared norms at the current iterate.
+        self.conv_sums = wp.zeros(E, dtype=ConvergenceSums, device=dev)
         self.newton_active = wp.zeros(E, dtype=int, device=dev)
         self.converged_env = wp.zeros(E, dtype=int, device=dev)
         self.newton_iterations_env = wp.zeros(E, dtype=int, device=dev)

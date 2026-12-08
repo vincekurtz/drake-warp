@@ -283,7 +283,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
 
         wp.launch(
             self.k.compute_scale,
-            dim=E,
+            dim=(E, N),
             inputs=[N, dyn, self.d_scale, self.a_inv_diag],
             device=self.device,
         )
@@ -469,6 +469,11 @@ class DrakeConvexSolve(SolveBuffersMixin):
                 self.momentum_cost,
                 self.cost_c,
                 self.step_norm_sq,
+                self.grad,
+                self.r_env,
+                self.constraint_impulse,
+                self.dof_impulse,
+                self.conv_sums,
             ],
             block_dim=self.ls_block_dim,
             device=self.device,
@@ -490,15 +495,10 @@ class DrakeConvexSolve(SolveBuffersMixin):
             self.k.update_active_conditional,
             dim=self.num_envs,
             inputs=[
-                self.dof_per_env,
                 int(max_iterations),
                 int(closing_an_iteration),
                 float(tolerance),
-                self.d_scale,
-                self.grad,
-                self.r_env,
-                self.constraint_impulse,
-                self.dof_impulse,
+                self.conv_sums,
                 self.alpha,
                 self.dell0,
                 self.step_norm_sq,
