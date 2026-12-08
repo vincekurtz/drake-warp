@@ -2,12 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # Modified for batched, masked solves.
 
-"""Batched, masked dense Cholesky factorization and solve.
+"""Batched, masked Cholesky factorization and solve.
 
 Each world factors its own SPD matrix A = L Lᵀ and solves L Lᵀ x = b, with
 one thread block per world. Worlds whose `env_active` flag is 0 are skipped.
 Matrices are padded to a multiple of `block_size`; padding rows and columns
 past the active size are treated as identity.
+
+The blocked walk is tile-sparse. A tile of L is nonzero only if its tile of
+A is, or fill reaches it through an earlier column, so the walk tracks which
+tiles are nonzero and skips every product with a zero tile. Zero tiles of L
+are stored as zeros, so any reader may treat L as dense. The result equals
+the dense factorization's up to the summation order of skipped zero terms,
+which is none: a skipped product is exactly zero.
 
 Based on Warp's tile blocked-Cholesky example
 (`warp/examples/tile/example_tile_block_cholesky.py`).
@@ -19,13 +26,20 @@ import warp as wp
 
 wp.set_module_options({"enable_backward": False})
 
+
+@wp.func_native("WP_TILE_SYNC();")
+def _block_sync():
+    """Barrier across the block; also orders its global-memory writes."""
+    ...
+
+
 # Threads per block for a single-tile dense Cholesky, by system size. A dense
 # n x n factorization is n sequential column steps, each ending in a block-wide
 # barrier, with parallel work per step shrinking as it descends, so narrow
 # blocks that let an SM host more worlds at once win up to n = 32, where a
 # tile row fits in one warp; above that the factorization needs more lanes.
 # This rule applies to the single-tile kernel only; the blocked walk uses
-# `block_size`-square tiles and a fixed 64 threads.
+# `block_size`-square tiles and a fixed 128 threads.
 _SINGLE_TILE_THREADS = ((32, 32), (40, 64))
 _SINGLE_TILE_THREADS_WIDE = 128
 
@@ -70,14 +84,85 @@ def _create_single_tile_cholesky_factor_solve_masked(n: int, dtype=wp.float32):
 
 
 @cache
+def _make_substitution(block_size, dtype, sparse=False):
+    """Build L y = b, Lᵀ x = y over `block_size` tiles.
+
+    With `sparse`, `nz[I, J]` flags the nonzero tiles of L and products with
+    a zero tile are skipped; otherwise `nz` is not read.
+    """
+
+    @wp.func
+    def substitute(
+        L_env: wp.array2d[dtype],
+        b_env: wp.array2d[dtype],
+        x_env: wp.array2d[dtype],
+        y_env: wp.array2d[dtype],
+        n: int,
+        nz: wp.array2d[int],
+    ):
+        # Forward substitution: L y = b.
+        for i in range(0, n, block_size):
+            rhs_tile = wp.tile_load(b_env, shape=(block_size, 1), offset=(i, 0))
+
+            if i > 0:
+                for j in range(0, i, block_size):
+                    # Nested so a dense build never reads `nz`.
+                    if wp.static(sparse):  # noqa: SIM102
+                        if nz[i // block_size, j // block_size] == 0:
+                            continue
+                    L_block = wp.tile_load(
+                        L_env, shape=(block_size, block_size), offset=(i, j)
+                    )
+                    y_block = wp.tile_load(
+                        y_env, shape=(block_size, 1), offset=(j, 0)
+                    )
+                    wp.tile_matmul(L_block, y_block, rhs_tile, alpha=-1.0)
+
+            L_tile = wp.tile_load(
+                L_env, shape=(block_size, block_size), offset=(i, i)
+            )
+            wp.tile_lower_solve_inplace(L_tile, rhs_tile)
+            wp.tile_store(y_env, rhs_tile, offset=(i, 0))
+
+        # Back substitution: L^T x = y.
+        for i in range(n - block_size, -1, -block_size):
+            rhs_tile = wp.tile_load(y_env, shape=(block_size, 1), offset=(i, 0))
+
+            if i + block_size < n:
+                for j in range(i + block_size, n, block_size):
+                    # Nested so a dense build never reads `nz`.
+                    if wp.static(sparse):  # noqa: SIM102
+                        if nz[j // block_size, i // block_size] == 0:
+                            continue
+                    L_tile = wp.tile_load(
+                        L_env, shape=(block_size, block_size), offset=(j, i)
+                    )
+                    L_T_tile = wp.tile_transpose(L_tile)
+                    x_tile = wp.tile_load(
+                        x_env, shape=(block_size, 1), offset=(j, 0)
+                    )
+                    wp.tile_matmul(L_T_tile, x_tile, rhs_tile, alpha=-1.0)
+
+            L_tile = wp.tile_load(
+                L_env, shape=(block_size, block_size), offset=(i, i)
+            )
+            wp.tile_upper_solve_inplace(wp.tile_transpose(L_tile), rhs_tile)
+            wp.tile_store(x_env, rhs_tile, offset=(i, 0))
+
+    return substitute
+
+
+@cache
 def _create_blocked_cholesky_factor_solve_kernel_batched_masked(
     block_size: int, dtype=wp.float32
 ):
     """Build a blocked kernel that factors A = L Lᵀ and solves L Lᵀ x = b.
 
     Warp's `blocked_cholesky_kernel` and `blocked_cholesky_solve_kernel`,
-    batched, masked, and fused into one launch.
+    batched, masked, tile-sparse, and fused into one launch.
     """
+
+    substitute = _make_substitution(block_size, dtype, sparse=True)
 
     @wp.kernel(module="unique")
     def blocked_cholesky_factor_solve_batched_masked(
@@ -88,12 +173,14 @@ def _create_blocked_cholesky_factor_solve_kernel_batched_masked(
         y: wp.array3d[dtype],
         active_matrix_size: int,
         env_active: wp.array[int],
+        nonzero: wp.array3d[int],
     ):
         """Factor A = L Lᵀ, then solve L y = b and Lᵀ x = y.
 
         One thread block per world. Walks `block_size`-square tiles; loaded
         tiles of A are set to identity past `active_matrix_size`, so the
-        padded factorization stays well-posed.
+        padded factorization stays well-posed. `nonzero[env, I, J]` records
+        which tiles of L are nonzero; products with a zero tile are skipped.
         """
         env, tid_block = wp.tid()
         if env_active[env] == 0:
@@ -106,6 +193,7 @@ def _create_blocked_cholesky_factor_solve_kernel_batched_masked(
         b_env = b[env]
         x_env = x[env]
         y_env = y[env]
+        nz = nonzero[env]
 
         n = ((active_matrix_size + block_size - 1) // block_size) * block_size
 
@@ -138,8 +226,11 @@ def _create_blocked_cholesky_factor_solve_kernel_batched_masked(
                         value = wp.where(row == col, dtype(1.0), dtype(0.0))
                     A_kk_tile[row, col] = value
 
+            kt = k // block_size
             if k > 0:
                 for j in range(0, k, block_size):
+                    if nz[kt, j // block_size] == 0:
+                        continue
                     L_block = wp.tile_load(
                         L_env, shape=(block_size, block_size), offset=(k, j)
                     )
@@ -148,6 +239,8 @@ def _create_blocked_cholesky_factor_solve_kernel_batched_masked(
 
             L_kk_tile = wp.tile_cholesky(A_kk_tile)
             wp.tile_store(L_env, L_kk_tile, offset=(k, k))
+            if tid_block == 0:
+                nz[kt, kt] = 1
 
             for i in range(end, n, block_size):
                 A_ik_tile = wp.tile_load(
@@ -180,8 +273,20 @@ def _create_blocked_cholesky_factor_solve_kernel_batched_masked(
                             )
                         A_ik_tile[row, col] = value
 
+                # The tile of L is nonzero if A's is or an update fills it.
+                # Every lane reduces the same tile, so `live` is uniform.
+                it = i // block_size
+                live = int(0)
+                if wp.tile_extract(
+                    wp.tile_max(wp.tile_map(wp.abs, A_ik_tile)), 0
+                ) != dtype(0.0):
+                    live = 1
                 if k > 0:
                     for j in range(0, k, block_size):
+                        jt = j // block_size
+                        if nz[it, jt] == 0 or nz[kt, jt] == 0:
+                            continue
+                        live = 1
                         L_tile = wp.tile_load(
                             L_env, shape=(block_size, block_size), offset=(i, j)
                         )
@@ -191,51 +296,26 @@ def _create_blocked_cholesky_factor_solve_kernel_batched_masked(
                         L_T_tile = wp.tile_transpose(L_2_tile)
                         wp.tile_matmul(L_tile, L_T_tile, A_ik_tile, alpha=-1.0)
 
-                t = wp.tile_transpose(A_ik_tile)
-                wp.tile_lower_solve_inplace(L_kk_tile, t)
-                sol_tile = wp.tile_transpose(t)
-                wp.tile_store(L_env, sol_tile, offset=(i, k))
-
-        # Forward substitution: L y = b.
-        for i in range(0, n, block_size):
-            rhs_tile = wp.tile_load(b_env, shape=(block_size, 1), offset=(i, 0))
-
-            if i > 0:
-                for j in range(0, i, block_size):
-                    L_block = wp.tile_load(
-                        L_env, shape=(block_size, block_size), offset=(i, j)
+                if live != 0:
+                    t = wp.tile_transpose(A_ik_tile)
+                    wp.tile_lower_solve_inplace(L_kk_tile, t)
+                    sol_tile = wp.tile_transpose(t)
+                    wp.tile_store(L_env, sol_tile, offset=(i, k))
+                else:
+                    wp.tile_store(
+                        L_env,
+                        wp.tile_zeros(
+                            shape=(block_size, block_size), dtype=dtype
+                        ),
+                        offset=(i, k),
                     )
-                    y_block = wp.tile_load(
-                        y_env, shape=(block_size, 1), offset=(j, 0)
-                    )
-                    wp.tile_matmul(L_block, y_block, rhs_tile, alpha=-1.0)
+                if tid_block == 0:
+                    nz[it, kt] = live
+            # The flags written by lane 0 are read by every lane from the next
+            # column on.
+            _block_sync()
 
-            L_tile = wp.tile_load(
-                L_env, shape=(block_size, block_size), offset=(i, i)
-            )
-            wp.tile_lower_solve_inplace(L_tile, rhs_tile)
-            wp.tile_store(y_env, rhs_tile, offset=(i, 0))
-
-        # Back substitution: L^T x = y.
-        for i in range(n - block_size, -1, -block_size):
-            rhs_tile = wp.tile_load(y_env, shape=(block_size, 1), offset=(i, 0))
-
-            if i + block_size < n:
-                for j in range(i + block_size, n, block_size):
-                    L_tile = wp.tile_load(
-                        L_env, shape=(block_size, block_size), offset=(j, i)
-                    )
-                    L_T_tile = wp.tile_transpose(L_tile)
-                    x_tile = wp.tile_load(
-                        x_env, shape=(block_size, 1), offset=(j, 0)
-                    )
-                    wp.tile_matmul(L_T_tile, x_tile, rhs_tile, alpha=-1.0)
-
-            L_tile = wp.tile_load(
-                L_env, shape=(block_size, block_size), offset=(i, i)
-            )
-            wp.tile_upper_solve_inplace(wp.tile_transpose(L_tile), rhs_tile)
-            wp.tile_store(x_env, rhs_tile, offset=(i, 0))
+        substitute(L_env, b_env, x_env, y_env, n, nz)
 
     return blocked_cholesky_factor_solve_batched_masked
 
@@ -291,7 +371,9 @@ class BlockCholeskySolverBatched:
                     block_size, dtype
                 )
             )
-            self.num_threads_per_block = 64
+            # The walk is sequential over tiles, so a world's latency is the
+            # sum of its tile operations; 128 lanes shorten each.
+            self.num_threads_per_block = 128
 
         self.L = wp.zeros(
             shape=(
@@ -306,6 +388,12 @@ class BlockCholeskySolverBatched:
             shape=(self.batch_size, self.max_num_equations, 1),
             dtype=self.dtype,
             device=self.device,
+        )
+        # Nonzero flags of L's tiles, rewritten by every factorization and
+        # read only within it.
+        tiles = self.max_num_equations // block_size
+        self.nonzero = wp.zeros(
+            shape=(self.batch_size, tiles, tiles), dtype=int, device=device
         )
 
     def factorize_and_solve_masked(
@@ -347,6 +435,7 @@ class BlockCholeskySolverBatched:
                 self.y,
                 int(num_active_equations),
                 env_active,
+                self.nonzero,
             ],
             block_dim=self.num_threads_per_block,
             device=self.device,

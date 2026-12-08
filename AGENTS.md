@@ -384,7 +384,8 @@ and [the ICF paper, v3](https://arxiv.org/abs/2312.03908v3). Changes to the foll
   solver also applies it per D6 axis.
 - The returned Hessian is the last one assembled, not the Hessian at the
   final velocity. `hessian_iteration` identifies its iterate (-1 means none).
-- Dense batched float32 Cholesky with Jacobi scaling and a diagonal shift.
+- Batched float32 Cholesky with Jacobi scaling and a diagonal shift, dense
+  per tile; systems wider than one tile skip products with zero tiles.
   Fixed-step semi-implicit Euler. Forward simulation only; no CENIC error
   control.
 - Contact materials are stored per contact, not per patch. The mixing rules
