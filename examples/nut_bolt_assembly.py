@@ -8,7 +8,7 @@ The thread friction coefficient is 0.3.
 The FR3 comes from `newton-assets`. Signed distance fields from the
 IsaacGymEnvs Factory meshes model thread contact. Joint-space PD tracks
 an inverse-kinematics trajectory with gravity compensation through
-`joint_act`. Only the finger pads collide with the parts.
+`joint_f`. Only the finger pads collide with the parts.
 
 With `--world-count N`, each world places the nut, the bolt, and the goal at
 its own positions and yaws, so the arms take different paths and thread from
@@ -33,8 +33,9 @@ import numpy as np
 import trimesh
 import warp as wp
 from frame_timer import FrameTimer
+from solver_choice import add_solver_arg, make_solver
 
-from drake_warp import DrakeParams, SolverDrake
+from drake_warp import DrakeParams
 
 # ---- Parts -----------------------------------------------------------------
 FACTORY_REPO = "https://github.com/isaac-sim/IsaacGymEnvs.git"
@@ -235,9 +236,10 @@ class Example:
         self.bodies_per_world = world.body_count
         self.model = builder.finalize()
 
-        self.solver = SolverDrake(
+        self.solver = make_solver(
             self.model,
-            config=DrakeParams(max_rigid_contacts=CONTACTS_PER_WORLD),
+            args,
+            DrakeParams(max_rigid_contacts=CONTACTS_PER_WORLD),
         )
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
@@ -261,7 +263,7 @@ class Example:
         self.arm_mask = wp.array(
             root % self.bodies_per_world < self.robot_bodies, dtype=bool
         )
-        self.gravity_force = wp.zeros_like(self.control.joint_act)
+        self.gravity_force = wp.zeros_like(self.control.joint_f)
 
         self._setup_ik()
         self._setup_tasks()
@@ -573,7 +575,7 @@ class Example:
                 gravity_force=self.gravity_force,
                 mask=self.arm_mask,
             )
-            wp.copy(self.control.joint_act, self.gravity_force)
+            wp.copy(self.control.joint_f, self.gravity_force)
             self.collision_pipeline.collide(self.state_0, self.contacts)
             self.solver.step(
                 self.state_0,
@@ -660,6 +662,7 @@ class Example:
     def create_parser():
         parser = newton.examples.create_parser()
         newton.examples.add_world_count_arg(parser)
+        add_solver_arg(parser)
         parser.set_defaults(num_frames=2400)
         return parser
 

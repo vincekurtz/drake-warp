@@ -17,8 +17,7 @@ import newton.examples
 import numpy as np
 import warp as wp
 from frame_timer import FrameTimer
-
-from drake_warp import SolverDrake
+from solver_choice import add_solver_arg, make_solver
 
 MENAGERIE_REPO = "https://github.com/google-deepmind/mujoco_menagerie.git"
 MENAGERIE_COMMIT = "526cc497b73413ecd990200b926be9357c6e6b26"
@@ -201,7 +200,7 @@ class Example:
         start[2] += SPAWN_LIFT
         self.spawn_q = wp.array(start, dtype=wp.float32)
 
-        self.solver = SolverDrake(self.model)
+        self.solver = make_solver(self.model, args)
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
@@ -427,6 +426,7 @@ class Example:
     def create_parser():
         parser = newton.examples.create_parser()
         newton.examples.add_world_count_arg(parser)
+        add_solver_arg(parser)
         parser.set_defaults(num_frames=1200)
         return parser
 

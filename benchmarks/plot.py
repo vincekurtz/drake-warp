@@ -48,8 +48,9 @@ class _PlainLogFormatter(LogFormatter):
 def _label(run):
     dirty = "+" if run["dirty"] else ""
     device = {r["device"] for r in run["results"]}
+    solver = run.get("solver", "drake")
     return (
-        f"{run['commit'][:8]}{dirty} {run['subject'][:40]}"
+        f"[{solver}] {run['commit'][:8]}{dirty} {run['subject'][:40]}"
         f"\n({run['date'][:16]}, {', '.join(sorted(device))})"
     )
 

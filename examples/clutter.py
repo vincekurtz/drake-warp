@@ -19,8 +19,9 @@ import newton.examples
 import numpy as np
 import warp as wp
 from frame_timer import FrameTimer
+from solver_choice import add_solver_arg, make_solver
 
-from drake_warp import DrakeParams, SolverDrake
+from drake_warp import DrakeParams
 
 # From the ICF paper.
 OBJECT_COUNT_PER_COLUMN = 10
@@ -64,7 +65,7 @@ class Example:
             builder.add_world(self._build_world(rng))
         self.model = builder.finalize()
 
-        self.solver = SolverDrake(self.model, config=DrakeParams())
+        self.solver = make_solver(self.model, args, DrakeParams())
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
@@ -221,6 +222,7 @@ class Example:
     def create_parser():
         parser = newton.examples.create_parser()
         newton.examples.add_world_count_arg(parser)
+        add_solver_arg(parser)
         parser.set_defaults(num_frames=200)
         return parser
 

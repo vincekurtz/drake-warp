@@ -31,9 +31,8 @@ import numpy as np
 import onnx
 import warp as wp
 from frame_timer import FrameTimer
+from solver_choice import add_solver_arg, make_solver
 from warp_nn.runtime import OnnxRuntime
-
-from drake_warp import SolverDrake
 
 # The model at the mjlab commit the policy was trained on.
 MJLAB_REPO = "https://github.com/mujocolab/mjlab.git"
@@ -283,7 +282,7 @@ class Example:
         builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=MU))
         self.model = builder.finalize()
 
-        self.solver = SolverDrake(self.model)
+        self.solver = make_solver(self.model, args)
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
@@ -560,6 +559,7 @@ class Example:
     def create_parser():
         parser = newton.examples.create_parser()
         newton.examples.add_world_count_arg(parser)
+        add_solver_arg(parser)
         parser.set_defaults(num_frames=1000)
         return parser
 

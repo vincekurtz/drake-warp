@@ -43,6 +43,10 @@ def main():
     parser.add_argument(
         "--examples", nargs="+", choices=EXAMPLES, default=EXAMPLES
     )
+    parser.add_argument(
+        "--solver",
+        help="passed to each example as --solver (for example, mujoco)",
+    )
     opts = parser.parse_args()
 
     run = {
@@ -50,6 +54,7 @@ def main():
         "commit": _git("rev-parse", "HEAD"),
         "subject": _git("show", "-s", "--format=%s"),
         "dirty": bool(_git("status", "--porcelain", "--untracked-files=no")),
+        "solver": opts.solver or "drake",
         "python": platform.python_version(),
         "packages": {
             name: importlib.metadata.version(name)
@@ -72,6 +77,7 @@ def main():
                         "null",
                         "--world-count",
                         str(worlds),
+                        *(["--solver", opts.solver] if opts.solver else []),
                     ],
                     env={**os.environ, "DRAKE_WARP_TIMING_JSON": str(timing)},
                     capture_output=True,
@@ -92,7 +98,8 @@ def main():
 
     RESULTS.mkdir(parents=True, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    out = RESULTS / f"{stamp}-{run['commit'][:8]}.json"
+    tag = f"-{opts.solver}" if opts.solver else ""
+    out = RESULTS / f"{stamp}-{run['commit'][:8]}{tag}.json"
     out.write_text(json.dumps(run, indent=1))
     print(f"wrote {out.relative_to(REPO)}")
     if failed:

@@ -23,8 +23,9 @@ import numpy as np
 import warp as wp
 from frame_timer import FrameTimer
 from newton.usd import SchemaResolverNewton, SchemaResolverPhysx
+from solver_choice import add_solver_arg, make_solver
 
-from drake_warp import DrakeParams, SolverDrake
+from drake_warp import DrakeParams
 
 SLOPE = 0.06  # ground pitch about y, descending toward +x [rad]
 MU_STATIC = 1.0  # ground friction; the feet carry the same value [-]
@@ -109,9 +110,10 @@ class Example:
         self.crank_coord = int(self.model.joint_q_start.numpy()[crank])
         self.bodies_per_world = beest.body_count
 
-        self.solver = SolverDrake(
+        self.solver = make_solver(
             self.model,
-            config=DrakeParams(contact_mu_dynamic_ratio=MU_DYNAMIC_RATIO),
+            args,
+            DrakeParams(contact_mu_dynamic_ratio=MU_DYNAMIC_RATIO),
         )
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
@@ -210,6 +212,7 @@ class Example:
     def create_parser():
         parser = newton.examples.create_parser()
         newton.examples.add_world_count_arg(parser)
+        add_solver_arg(parser)
         parser.set_defaults(num_frames=600)
         return parser
 
