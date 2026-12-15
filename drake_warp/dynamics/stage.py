@@ -66,7 +66,9 @@ class DynamicsResult:
     body_local_dof_start: wp.array[int]
     body_cols: wp.array[int]
     body_col_stride: wp.array[int]
-    # [E*B]: sole world-rooted FREE joint index, or -1.
+    # [E*B]: sole world-rooted FREE joint index, or -1. Empty when a
+    # recorded step differentiates `joint_X_p`, which disables
+    # `has_identity_jacobian`.
     body_free_joint: wp.array[int]
 
     # [num_joints]: alias of `model.joint_X_p`, X_PF per joint.
@@ -396,6 +398,14 @@ class Dynamics:
 
         Built fresh on each call, since `free_motion.J` may be reallocated
         and a cached struct would silently keep the old buffer.
+
+        Args:
+            differentiate_anchor: Whether a recorded step differentiates
+                `joint_X_p`. If so, `body_free_joint` is empty, which
+                disables the identity-Jacobian shortcut for free roots.
+
+        Returns:
+            The `DynamicsResult` of this step.
         """
         d = DynamicsResult()
         d.dynamics_matrix_env = self.a_env

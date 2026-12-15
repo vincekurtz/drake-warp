@@ -110,7 +110,7 @@ def _drake_writeback_contact_forces(
     contact point C becomes the force f = γ/h [N], negated when Newton's
     body0 (the body of shape0) is the pair's body A. Writes the spatial
     force [f; p_0C_W × f] on body0 about its COM, expressed in W, to
-    `out_force[contact]`. `inv_dt` is 1/h [1/s].
+    `out_force[contact]`. `step_size` holds h [s].
     """
     inv_dt = 1.0 / scalar_value(step_size)
     env, slot = wp.tid()

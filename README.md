@@ -87,45 +87,40 @@ uv run --extra examples python examples/newton_example_shim.py robot_anymal_d
 
 ### Trajectory optimization and system identification
 
-These examples differentiate hydroelastic collision and the implicit solve
-on a Warp tape. On CUDA devices with memory pools, they capture the forward
-and backward passes for graph replay.
+These examples record hydroelastic collision and the implicit solve on a
+Warp tape. On CUDA devices with memory pools, they capture the forward and
+backward passes in a graph and replay it on each evaluation. See
+[Differentiating a rollout](#differentiating-a-rollout) for the tape setup.
 
-- [Trajectory optimization](examples/trajopt/trajectory.py) chooses four
-  12 ms pushes on an orange striker, each bounded to ±20 N per axis. The
-  goal is to move a blue ball 45 mm forward and 10 mm up in 96 ms in zero
-  gravity. The viewer shows the predicted path in white and goal in green.
-- [Bouncing ball](examples/trajopt/bounce.py) runs Newton’s `diffsim_ball`
-  scene, renderer and loss plot. Gradient descent adjusts all three
-  components of launch velocity and all three components of initial spin
-  to minimize squared distance to the target. The initial guesses are
-  (0, 7.5, −5) m/s and (0, 12, 0) rad/s. Dark dots track the sphere’s
-  orientation. Both the floor and wall contacts use μ = 0.1. The adapter
-  assumes one floor bounce followed by a hit on the front face of the wall.
-  It differentiates the ballistic flights between impacts and resolves
-  each impact with 64 hydroelastic steps of 0.4 ms.
-- [Allegro cube reorientation](examples/trajopt/allegro.py) rolls a free
-  50 mm cube across a palm-up left hand. Starting from a neutral grasp,
-  projected Adam optimizes eight sets of 16 joint targets together over
-  0.7 s. The goal is a −170° turn about world Y. The loss measures position
-  and orientation at three times in the last 60 ms. Only the fingers are
-  actuated. The example fits hydroelastic boxes to the palm and finger
-  collision meshes and disables hand self-collision.
-- [System identification](examples/trajopt/system_id.py) fits a uniform
-  block’s mass and a shared block–ground friction coefficient across four
-  throws with different orientations and spins. A known 50 ms force makes
-  mass observable. Sliding and tumbling reveal friction. Each 50 ms clip
-  starts at the exact synthetic pose and velocity, and the loss uses
-  positions with 0.5 mm Gaussian noise. The first 550 ms supply 44 clips
-  simulated in parallel. The final 450 ms test the prediction from launch
-  without any state resets.
+- [Trajectory optimization](examples/trajopt/trajectory.py): an orange
+  striker pushes a blue ball in zero gravity. L-BFGS-B chooses four 12 ms
+  striker forces, each bounded to ±20 N along x and z, to move the ball
+  45 mm forward and 10 mm up in 96 ms. The viewer shows the predicted path
+  in white and the goal in green.
+- [Bouncing ball](examples/trajopt/bounce.py): Newton's `diffsim_ball`
+  scene, renderer and loss plot with DrakeWarp impacts. Gradient descent
+  adjusts the launch velocity and initial spin, starting from
+  (0, 7.5, −5) m/s and (0, 12, 0) rad/s, to minimize the squared distance
+  to the target. The shot hits the floor once and then the front face of
+  the wall, both with μ = 0.1. The flights between impacts are solved
+  analytically, and each impact takes 64 hydroelastic steps of 0.4 ms.
+  Dark dots on the sphere show its orientation.
+- [Allegro cube reorientation](examples/trajopt/allegro.py): a palm-up
+  Allegro left hand rolls a free 50 mm cube through a −170° turn about
+  world Y. Projected Adam optimizes eight knots of 16 finger joint targets
+  over 0.7 s, starting from a neutral grasp. The loss measures cube pose
+  error at three samples in the last 60 ms. The hand's collision meshes are
+  replaced by fitted hydroelastic boxes, and hand self-collision is off.
+- [System identification](examples/trajopt/system_id.py): L-BFGS-B fits a
+  uniform block's mass and its block–ground friction coefficient to four
+  throws with different orientations and spins. A known 50 ms push makes
+  mass observable, and sliding and tumbling reveal friction. The first
+  550 ms become 44 clips of 50 ms, simulated in parallel worlds. Each clip
+  starts at the exact synthetic pose and velocity, and the loss compares
+  positions to tracks with 0.5 mm Gaussian noise. The last 450 ms test the
+  fit from launch, without resets.
 
-The block replay alternates between the initial guess and the fit. The
-striped orange block is the simulation. The translucent blue block and
-dotted path show the noise-free reference. In the GL side panel, **Compare**
-toggles the parameters at the current time and **Next throw** skips ahead.
-
-Run from the repository root.
+Run from the repository root:
 
 ```sh
 uv run --extra examples python -m examples.trajopt.trajectory
@@ -134,32 +129,32 @@ uv run --extra examples python -m examples.trajopt.allegro
 uv run --extra examples python -m examples.trajopt.system_id
 ```
 
-To watch the ball at one-eighth speed, run
-`uv run --extra examples python examples/trajopt/bounce.py --slow-motion`.
-Each 0.6 s shot takes about 4.8 s to play. Add `--render-fps 30` for
-one-sixteenth speed. Playback speed leaves the physics unchanged.
+Append `--viewer null --num-frames 80 --test` to the trajectory, ball and
+identification commands to run headlessly. These runs compare each
+parameter type against central differences with fresh collisions and check
+the final estimate or target error. For Allegro, `--viewer null
+--num-frames 1 --test` checks a final-knot derivative, the joint target
+bounds, hand contact, and the 8 mm and 8° hold tolerances.
 
-Allegro downloads Newton’s `wonik_allegro` asset on first use. CUDA is
-recommended. The viewer plays the neutral grasp, then the best trajectory
-every 10 iterations, and loops the final solution. Set `--playback-every N`
-to change the playback and reporting interval or use `--playback-every 0`
-for final playback only. The null viewer skips previews.
-The wireframe shows the goal. Match the gold corners to see
-the rotation. Set `--goal-position X Y Z` in meters and `--goal-rpy R P Y`
-in degrees to change the goal. The default budget is 350 iterations with
-early stopping. Contact transitions can lead to different local minima.
-Use `--viewer null --num-frames 1 --test` to check a final-knot derivative,
-joint target bounds, contact and the 8 mm and 8° hold tolerances.
-
-For the other examples, append `--viewer null --num-frames 80 --test` to run
-headlessly, compare each parameter type against central differences
-with fresh collisions, and check the final estimates or target error.
-Use `--num-frames 960`
-for a full cycle of all four throws. The two-ball and identification
-examples use SciPy’s L-BFGS-B with `--iterations` defaulting to 15. The
-ball example follows Newton’s schedule, showing the first shot and every
-16th update. Use `--verbose` to see each update. See
-[Differentiating a rollout](#differentiating-a-rollout) for the tape setup.
+- **Trajectory and identification.** `--iterations` sets the L-BFGS-B
+  budget (default 15). The identification replay alternates between the
+  initial guess and the fit. The striped orange block is the simulation;
+  the translucent blue block and dotted path are the noise-free reference.
+  In the GL side panel, **Compare** toggles the parameters at the current
+  time and **Next throw** skips ahead.
+- **Ball.** Following Newton's schedule, the viewer shows the first shot
+  and every 16th update. `--verbose` logs every update. `--slow-motion`
+  plays each 0.6 s shot over about 4.8 s, and adding `--render-fps 30`
+  halves the speed again. Playback speed does not change the physics.
+- **Allegro.** The example downloads Newton's `wonik_allegro` asset on
+  first use, and CUDA is recommended. The viewer plays the neutral grasp,
+  then the best trajectory every 10 iterations, and finally loops the
+  solution. `--playback-every N` changes that interval, and 0 plays only
+  the final solution; the null viewer skips previews. The wireframe cube
+  is the goal: match the gold corners. `--goal-position X Y Z` [m] and
+  `--goal-rpy R P Y` [degrees] change it. The default budget is 350
+  iterations with early stopping. Contact transitions can lead to
+  different local minima.
 
 ## Simulation Example
 
@@ -306,7 +301,9 @@ interest. `SolverDrake.differentiable_inputs` lists the supported step
 inputs by owner. A physical scalar such as `dt` can receive gradients as a
 one-element float32 Warp array on the model device. Keep the recorded
 states, contact buffers and shape transforms unchanged through backward.
-Call `tape.zero()` before differentiating the same rollout again.
+Call `tape.zero()` before differentiating the same rollout again. Backward
+consumes the gradients of each step's outputs, so after it an intermediate
+state's `.grad` reads zero unless that array has `retain_grad` set.
 
 **Velocity solve.** For inputs x and accepted velocity v, write
 F(v, x) = ∇ℓ(v). The implicit function theorem gives the contribution
@@ -352,7 +349,9 @@ Solver-wide defaults and tolerances live in
 | `drake:contact_dissipation` | -1 (use `DrakeParams`) | Hunt–Crossley dissipation [s/m] |
 | `drake:friction_dynamic` | -1 (use `DrakeParams`) | Dynamic friction coefficient [-] |
 
-**Per shape**, read by `HydroelasticPipeline`:
+**Per shape**, read by `HydroelasticPipeline`. It also reads
+`drake:contact_dissipation`, whatever `use_shape_materials` is, with -1
+selecting `HydroelasticConfig.default_dissipation`.
 
 | Attribute | Default | Meaning |
 | --- | --- | --- |
@@ -415,8 +414,11 @@ compensation.
   or `None` to disable contact for a step. Body-pair contact reduction in
   Newton's pipeline is not supported.
 - Hydroelastic contact covers compliant boxes, spheres, and capsules, and
-  rigid `PLANE` half-spaces. Any other compliant shape, or a plane with a
-  modulus, is rejected. To mix it with point contact, build the
+  rigid `PLANE` half-spaces, which are infinite whatever their display
+  extents. Any other compliant shape, or a plane with a modulus, is
+  rejected. `HydroelasticPipeline` mixes each pair's dissipation from
+  `drake:contact_dissipation` and `HydroelasticConfig.default_dissipation`
+  once, at construction. To mix it with point contact, build the
   `CollisionPipeline` with `broad_phase="explicit"` on
   `hydro.remaining_shape_pairs()` and append the hydroelastic contacts with
   `collide(..., append=True)`, so no shape pair gets both.

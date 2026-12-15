@@ -61,7 +61,12 @@ def compose_child_body_transform(
     X_BM: wp.transform,
     shortcut: bool = True,
 ) -> wp.transform:
-    """Body pose X_WB = X_WF X_FM X_BM⁻¹, skipping the inverse when X_BM = I."""
+    """Body pose X_WB = X_WF X_FM X_BM⁻¹.
+
+    With `shortcut`, the inverse is skipped when X_BM = I. A recorded step
+    that differentiates `joint_X_c` passes False, since the derivative with
+    respect to X_BM is nonzero even at X_BM = I.
+    """
     X_WM = X_WF * X_FM
     if shortcut and is_identity_transform(X_BM):
         return X_WM

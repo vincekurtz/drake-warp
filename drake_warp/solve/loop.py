@@ -29,7 +29,7 @@ from drake_warp.intake.support import check_supported_constraints
 from drake_warp.intake.tendons import tendon_index_maps
 from drake_warp.math.arrays import copy_f32, copy_f32_where
 from drake_warp.math.blocked_cholesky import BlockCholeskySolverBatched
-from drake_warp.math.scalar import scalar_input
+from drake_warp.math.scalar import ScalarInput, scalar_input
 from drake_warp.math.tape import recording
 from drake_warp.params import DrakeParams
 from drake_warp.solve.adjoint import AdjointWorkspace, make_adjoint_operators
@@ -220,7 +220,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
         self,
         dyn: DynamicsResult,
         r: wp.array,
-        dt: float,
+        dt: ScalarInput,
         *,
         state=None,
         joint_target_q: wp.array | None = None,
@@ -352,9 +352,19 @@ class DrakeConvexSolve(SolveBuffersMixin):
         self.constraints.refresh_gates()
 
     def adjoint_workspace(self, tape, slots):
-        # Each tape executes its callbacks in reverse order on the current
-        # stream. Independent tapes own separate workspaces. The last
-        # recorded step releases the workspace when the tape is reset.
+        """Return the `AdjointWorkspace` shared by `tape`'s recorded steps.
+
+        Each tape executes its callbacks in reverse order on the current
+        stream. Independent tapes own separate workspaces. The last
+        recorded step releases the workspace when the tape is reset.
+
+        Args:
+            tape: The recording tape.
+            slots: Body-pair slot count of the recorded step.
+
+        Returns:
+            The workspace for (`tape`, stream, `slots`).
+        """
         stream = (
             wp.get_stream(self.device).cuda_stream
             if self.device.is_cuda
@@ -369,6 +379,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
 
     @cached_property
     def adjoint_operators(self):
+        """The adjoint's residual and Hessian kernels for this solve."""
         return make_adjoint_operators(
             self.constraints.CliquePayload,
             self.constraints.clique_hessian_entry,
@@ -407,7 +418,8 @@ class DrakeConvexSolve(SolveBuffersMixin):
         and the residual that backward re-evaluates at the accepted v agree
         exactly. Accumulating α J Δv instead lets float32 rounding drift from
         J v, and stiff friction curvature can turn that drift into a change
-        in ‖D ∇ℓ‖ larger than θ.
+        in ‖D ∇ℓ‖ larger than θ. Unrecorded steps pay the J v product too;
+        AGENTS.md ("Deliberate differences") records the measured cost.
         """
         self._launch_body_velocities(
             dyn, self.v_flat, self.V_WBcm_W, active, with_prescribed=True
@@ -449,7 +461,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
             )
 
     def _eval_state(
-        self, dyn, dt: float, active, *, after_line_search: bool = False
+        self, dyn, dt: ScalarInput, active, *, after_line_search: bool = False
     ) -> None:
         """Evaluate ℓ, ∇ℓ, and the constraint terms at the current v.
 
@@ -701,7 +713,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
     def _run_exact_line_search(
         self,
         dyn,
-        dt: float,
+        dt: ScalarInput,
         *,
         alpha_max: float,
         ls_tolerance: float,
@@ -787,7 +799,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
         self,
         *,
         dyn,
-        dt: float,
+        dt: ScalarInput,
         tolerance: float,
         max_iterations: int,
         alpha_max: float,
@@ -828,7 +840,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
         self,
         *,
         dyn,
-        dt: float,
+        dt: ScalarInput,
         tolerance: float,
         max_iterations: int,
         alpha_max: float,
@@ -889,7 +901,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
         joint_target_q,
         joint_target_vel,
         joint_act,
-        dt: float,
+        dt: ScalarInput,
         *,
         targets_present: bool,
         tendon_target_pos=None,
@@ -962,7 +974,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
         joint_target_q,
         joint_target_vel,
         joint_act,
-        dt: float,
+        dt: ScalarInput,
         *,
         targets_present: bool,
         tendon_target_pos=None,

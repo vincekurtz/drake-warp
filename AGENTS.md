@@ -3,9 +3,10 @@ also running on CPU. Each step solves a
 convex problem for the next-step generalized velocity, using ICF contact, then
 integrates positions. The README's "Solver Details" section states the
 formulation. The public API is `SolverDrake`, `DrakeParams`, `SolveStatus`,
-and `GradientStatus`, exported from `drake_warp`. Their docstrings are the
-user-facing contract for inputs, reset, notifications, graph capture, and
-result lifetimes. Keep them accurate when behavior changes.
+`GradientStatus`, `HydroelasticPipeline`, and `HydroelasticConfig`, exported
+from `drake_warp`. Their docstrings are the user-facing contract for inputs,
+reset, notifications, graph capture, and result lifetimes. Keep them accurate
+when behavior changes.
 
 ## Commands
 
@@ -55,8 +56,9 @@ Imports are absolute, rooted at `drake_warp`, and flow in one direction:
   host mesh and pressure-field generators (`meshes.py`), compliant geometry
   packing and BVHs (`geometry.py`), the contact-surface kernels
   (`kernels.py`), and `HydroelasticPipeline` (`pipeline.py`), which writes
-  a `newton.Contacts` buffer that `constraints/contact/` consumes. It
-  depends on `constraints/contact/patches` only for filter-pair parsing.
+  a `newton.Contacts` buffer that `constraints/contact/` consumes. Its only
+  `constraints/` dependency is filter-pair parsing in
+  `constraints/contact/patches`.
   On a tape, `adjoint.py` differentiates the emitted polygons at fixed
   topology with respect to body poses and shape transforms.
 - `solver.py` coordinates the stages; `params.py` holds `DrakeParams`.
@@ -64,7 +66,7 @@ Imports are absolute, rooted at `drake_warp`, and flow in one direction:
 A constraint supplies its cost, impulse, and curvature. It does not own
 articulated dynamics or run the global solve. Every `newton._src` import goes
 in `_newton_internal.py`, so that a Newton release that moves one breaks only
-one module.
+one module. Likewise, every `warp._src` access goes in `_warp_internal.py`.
 
 ## Notation and units
 
@@ -168,9 +170,9 @@ convergence flags, or another constraint's rows.
   use it. The stored A-side impulse is negated, so it is subtracted during
   assembly.
 - Contact reads any `newton.Contacts`. A positive `rigid_contact_stiffness`
-  marks a hydroelastic face contact and is used as k_s unchanged; a
-  nonnegative `rigid_contact_dissipation` (a DrakeWarp extension written by
-  `HydroelasticPipeline`) overrides the global dissipation for that contact.
+  marks a hydroelastic face contact and is used as k_s unchanged. For such a
+  contact, a nonnegative `rigid_contact_dissipation` (a DrakeWarp extension
+  written by `HydroelasticPipeline`) overrides the global dissipation.
 
 Register DOF members in `solve/loop.py` (`DofConstraintSet`) and body-pair
 members in `solver.py` (`BodyPairConstraintSet`).
@@ -250,8 +252,9 @@ invariants.
   CAPSULE shapes and against PLANE rigid half-spaces (`hydroelastic/`).
 - `HydroelasticPipeline` rejects a compliant shape of any other type and a
   PLANE with a modulus (Drake has no compliant half-space against compliant
-  meshes). It honors Newton's `COLLIDE_SHAPES`, groups, and filter pairs.
-  A scene that also runs `newton.CollisionPipeline` builds it with
+  meshes). A PLANE is an infinite half-space whatever its display extents.
+  The pipeline honors Newton's `COLLIDE_SHAPES`, groups, and filter pairs.
+  Pair dissipation is mixed once, at construction. A scene that also runs `newton.CollisionPipeline` builds it with
   `broad_phase="explicit"` on `remaining_shape_pairs()` and appends the
   hydroelastic contacts with `collide(..., append=True)`, so no pair gets
   both point and hydroelastic contacts.
@@ -414,6 +417,18 @@ and [the ICF paper, v3](https://arxiv.org/abs/2312.03908v3). Changes to the foll
 - Dense batched float32 Cholesky with Jacobi scaling and a diagonal shift.
   Fixed-step semi-implicit Euler without CENIC error control. The implicit
   adjoint differentiates the stationarity residual at the accepted velocity.
+- Every Newton iterate recomputes body velocities as V = J v + b, rather
+  than accumulating α J Δv after each accepted step. ∇ℓ is then a function
+  of v alone, so the forward convergence test and the residual backward
+  evaluates at the accepted v agree exactly; float32 accumulation drift,
+  amplified by stiff friction curvature, can otherwise change ‖D ∇ℓ‖ by
+  more than θ. The cost is a J v product per body per iteration instead of
+  an update, on unrecorded steps too. Against the incremental update, it
+  measured 5–7% more time per frame on `examples/stewart_platform.py` and
+  1–6% on `examples/clutter.py` (RTX PRO 6000 Blackwell, CUDA graphs,
+  1200 frames after 60 warmup frames, synchronized). Restoring the update
+  for steps that are neither recorded nor `require_stationarity` would
+  recover that time at the cost of a second code path.
 - Contact materials are stored per contact, not per patch. The mixing rules
   follow Drake's compliant-contact rules (`constraints/contact/material.py`).
   Newton's `shape_material_kd` is not Hunt–Crossley dissipation.

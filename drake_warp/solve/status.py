@@ -46,8 +46,8 @@ class GradientStatus(IntEnum):
     """Per-world result of the most recent backward seed on a recorded step.
 
     Non-negative codes mark a valid gradient and name the stage of the
-    adjoint solve H x = ∂L/∂v that met its tolerance. Negative codes mark an
-    invalid gradient; that world's pullback is NaN.
+    adjoint solve H λ = ∂L/∂v that met its tolerance. Negative codes mark an
+    invalid gradient; a seeded world's pullback is then NaN.
     """
 
     REUSED = 0
@@ -56,7 +56,8 @@ class GradientStatus(IntEnum):
     With `require_stationarity=True`, it met the residual tolerance against
     the exact H without correction. Without it, the forward step factored
     S H S + ε_H I at the accepted velocity for this solve, which is accepted
-    without a residual check.
+    without a residual check. A later backward pass through a step that was
+    REFACTORED reuses that fresh, unshifted factor and also reports REUSED.
     """
     REFINED_ONCE = 1
     """The forward factor needed one correction against the exact H.
@@ -72,8 +73,9 @@ class GradientStatus(IntEnum):
     """H was assembled at the accepted velocity and factored afresh.
 
     With `require_stationarity=True`, after the forward factor missed the
-    tolerance or was unusable. Without it, only where the forward
-    factorization at the accepted velocity failed.
+    tolerance or was unusable. Without it, only where the forward solve at
+    the accepted velocity was unusable, which includes a world with
+    ∇ℓ(v) = 0 exactly, such as one at rest without forces.
     """
     ZERO_RHS = 4
     """No dynamic DOF received a seed; the pullback is zero."""
@@ -86,7 +88,7 @@ class GradientStatus(IntEnum):
     ADJOINT_SOLVE_FAILED = -2
     """The adjoint solve failed.
 
-    With `require_stationarity=True`, H x = ∂L/∂v missed its tolerance even
+    With `require_stationarity=True`, H λ = ∂L/∂v missed its tolerance even
     with a fresh factor. Without it, the single solve was not finite.
     """
     UNSUPPORTED_REACTION = -3

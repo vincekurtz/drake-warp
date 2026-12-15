@@ -1,28 +1,28 @@
 """Implicit velocity adjoint of one recorded step.
 
-Backward treats the accepted velocity v as the solution of ∇ℓ(v) = 0. It
-solves H x = ∂L/∂v for each world and seeds the stationarity residual with
--x. Kinematic DOFs are held fixed. `GradientStatus` records which stage
-produced x.
+Backward treats the accepted velocity v as the solution of ∇ℓ(v) = 0. For a
+loss L it solves H λ = ∂L/∂v for each world and seeds the stationarity
+residual with −λ. Kinematic DOFs are held fixed. `GradientStatus` records
+which stage produced λ. The kernels store λ in float64 arrays named `x`.
 
 With `require_stationarity`, a world is differentiated only if ‖D ∇ℓ(v)‖ ≤ θ
-or its solve converged to float32 precision, and x solves H x = ∂L/∂v with H
-the unshifted Hessian at v. The solve first reuses the forward Cholesky
+or its solve converged to float32 precision, and λ solves H λ = ∂L/∂v with
+H the unshifted Hessian at v. The solve first reuses the forward Cholesky
 factor of S H S + ε_H I as a preconditioner, with up to two corrections
 against the exact residual. A world that still misses the tolerance, or has
 no usable factor, assembles and factors H afresh. Residuals and corrections
 accumulate in float64.
 
 Without it, any converged solve is differentiated with one solve,
-x = S (S H S + ε_H I)⁻¹ S ∂L/∂v, against the factor that the recorded forward
+λ = S (S H S + ε_H I)⁻¹ S ∂L/∂v, against the factor that the recorded forward
 step assembled at v after its Newton loop. No residual is formed and nothing
 is refined. Only a world whose factorization failed assembles and factors
 the unshifted H at v once more.
 
-Storage. A recorded step keeps its factor L, scale S, and the 6x6 curvature
-blocks G_c of its body-pair slots. Each backward pass rebuilds the dense
-slot products J_c and G_c J_c in the tape's shared `AdjointWorkspace`.
-"""
+Storage. A recorded step keeps its Cholesky factor `L`, scale S, and the
+6x6 curvature blocks G_c of its body-pair slots. Each backward pass rebuilds
+the dense slot products J_c and G_c J_c in the tape's shared
+`AdjointWorkspace`."""
 
 from copy import copy
 
@@ -63,6 +63,10 @@ def _record_status(
     status: wp.array[int],
 ):
     """One thread per world: record whether forward left a usable result.
+
+    The forward factor is valid if H was assembled and the Newton solve with
+    it was usable. A world with ∇ℓ = 0 exactly fails the descent test behind
+    `usable`, so backward factors H afresh for it.
 
     `forward_error` is FORWARD_SOLVE_FAILED for a world whose solve did not
     converge. With `require_stationarity`, it is EXCESSIVE_RESIDUAL for a
@@ -425,7 +429,7 @@ def _finish(
 class AdjointWorkspace:
     """Temporary arrays overwritten by each step of one tape's backward pass.
 
-    `slots` is the body-pair slot count S; `jac` and `gj` hold J_c and
+    `slots` is the body-pair slot count; `jac` and `gj` hold J_c and
     G_c J_c for one batch of the step being reversed, [batch, 6S, N].
     """
 
@@ -516,7 +520,7 @@ class VelocityAdjoint:
         wp.launch(kernel, dim=dim, inputs=inputs, device=self.device)
 
     def backward(self, rhs, seed):
-        """Solve H x = `rhs` per world and write -x to `seed`, [E, N]."""
+        """Solve H λ = `rhs` per world and write −λ to `seed`, [E, N]."""
         work = self.work
         E, N = work.x.shape
         self.launch(
@@ -592,8 +596,7 @@ class VelocityAdjoint:
         """Run `stage` if a world still needs it.
 
         A captured graph tests the device predicate in a conditional node.
-        Eager execution reads it back: one synchronization costs less than
-        launching the later stages, which most steps do not need.
+        Eager execution reads the predicate back to the host.
         """
         if self.device.is_capturing:
             wp.capture_if(self.work.pending, lambda: stage(*args))
@@ -677,7 +680,7 @@ class VelocityAdjoint:
         self._if_pending(self._refine_final, rhs)
 
     def _factor(self, rhs):
-        """Assemble, factor, and solve H x = `rhs` for the PENDING worlds.
+        """Assemble, factor, and solve H λ = `rhs` for the PENDING worlds.
 
         The fresh factor replaces the forward one, so later backward passes
         on this step reuse it.

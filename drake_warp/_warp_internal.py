@@ -1,4 +1,4 @@
-"""Warp internals the step recorder needs that have no public equivalent.
+"""Warp internals with no public equivalent.
 
 Every ``warp._src`` access the package needs is collected here, so that a
 Warp release moving one of them breaks a single module.

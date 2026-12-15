@@ -18,6 +18,7 @@ import warp as wp
 
 from drake_warp.constraints.pairs import BodyPairSlots
 from drake_warp.math.arrays import zero_many
+from drake_warp.math.scalar import ScalarInput
 
 wp.set_module_options({"enable_backward": False})
 
@@ -112,7 +113,7 @@ class BodyPairConstraint(Constraint):
         """
 
     @abstractmethod
-    def evaluate(self, pools, active, dt: float) -> None:
+    def evaluate(self, pools, active, dt: ScalarInput) -> None:
         """Write each owned slot's ℓ_c, impulses and G_c at the iterate.
 
         Called once per Newton iterate. Reads `pools.V_WBcm_W`.
@@ -273,7 +274,7 @@ class BodyPairConstraintSet:
         self._seat_payloads()
         self.dynamics.assemble_jacobian(self.body_active)
 
-    def evaluate(self, pools, active, dt: float) -> None:
+    def evaluate(self, pools, active, dt: ScalarInput) -> None:
         """Write every member's ℓ_c, impulses and G_c at the iterate."""
         for c in self.constraints:
             c.evaluate(pools, active, dt)

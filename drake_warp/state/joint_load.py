@@ -102,7 +102,7 @@ class JointExternalForce:
         out: wp.array,
         dyn: DynamicsResult,
         solve_result: DrakeSolveResult,
-        dt: float,
+        dt: ScalarInput,
     ) -> None:
         """Write f_ext into `out`.
 

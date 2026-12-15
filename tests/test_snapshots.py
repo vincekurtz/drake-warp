@@ -11,7 +11,7 @@ import numpy as np
 import warp as wp
 
 from drake_warp.solve.snapshots import Extent, flush_snapshots
-from unittest_utils import add_function_test, get_test_devices
+from unittest_utils import add_function_test, get_cuda_test_devices
 
 
 class TestSnapshots(unittest.TestCase):
@@ -19,9 +19,10 @@ class TestSnapshots(unittest.TestCase):
 
 
 def test_snapshot_extents(test, device):
-    """Row, flat-count and static-length extents copy only their prefix."""
-    if not wp.get_device(device).is_cuda:
-        return  # Snapshots on the CPU are plain clones.
+    """Row, flat-count and static-length extents copy only their prefix.
+
+    CUDA only: snapshots on the CPU are plain clones.
+    """
     rows = np.arange(12, dtype=np.float32).reshape(3, 4) + 1.0
     flat = np.arange(10, dtype=np.float32) + 1.0
     src_rows = wp.array(rows, device=device)
@@ -59,7 +60,7 @@ add_function_test(
     TestSnapshots,
     "test_snapshot_extents",
     test_snapshot_extents,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
     check_output=False,
 )
 

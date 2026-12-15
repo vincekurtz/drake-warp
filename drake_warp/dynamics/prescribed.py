@@ -81,10 +81,19 @@ def _root_frame_twists(
     primed: wp.array[int],
     prev_X_p: wp.array[wp.transform],
 ):
-    """One thread per root differences its pose and advances the history.
+    """One thread per world-rooted root joint j: V_WF by backward difference.
 
-    A recorded anchor uses separate read buffers so backward sees the pose
-    and reset flag that preceded this step. Forward-only calls alias them.
+    Writes `joint_twist[j]` = [v_WFo; ω] in W [m/s; rad/s] (see the module
+    docstring), sets `motion_seen[j]` if it is nonzero, sets `primed[j]`,
+    and advances `prev_X_p[j]` to the current X_WF. Where `was_primed[j]` = 0
+    there is no previous pose: the twist is zero and the history is seeded.
+    The flag lives on the device so that a graph captured on the first step
+    still differences on replay.
+
+    `was_primed` and `previous` are read; `primed` and `prev_X_p` are
+    written. Forward-only calls alias each pair. A recorded anchor reads
+    separate copies, so backward sees the pose and flag that preceded this
+    step.
     """
     inv_dt = 1.0 / scalar_value(step_size)
     j = root_joints[wp.tid()]

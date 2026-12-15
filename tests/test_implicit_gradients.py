@@ -24,7 +24,8 @@ class TestImplicitGradients(unittest.TestCase):
 
 
 def test_forced_mass(test, device):
-    """Two worlds: one warm start without a factor, one reusing a factor."""
+    """Two worlds: one at rest, whose ∇ℓ = 0 forces a fresh factor, and one
+    reusing the forward factor."""
     m = fixtures.vertical_slider(num_worlds=2, device=device).newton_model
     m.gravity.zero_()
     m.body_mass.requires_grad = True
@@ -774,7 +775,8 @@ def test_contact_force_mirror(test, device):
     test.assertIsNone(s.last_gradient_status)
     test.assertGreaterEqual(status.numpy()[0], 0)
 
-    # The legacy mirror can also be the only gradient-enabled output.
+    # The `Contacts.force` mirror can also be the only gradient-enabled
+    # output.
     tape.zero()
     obs.contact_f.requires_grad = False
     s.reset_runtime_state()
@@ -929,7 +931,7 @@ def _check_cube_pullback(s, u, seed, h, shift=0.0, refined=True):
             # One float32 Cholesky solve: normwise error O(n κ(K) eps32).
             bound = 6 * np.linalg.cond(K) * np.finfo(np.float32).eps
             error = np.linalg.norm(g[e] - expected) / np.linalg.norm(expected)
-            assert error <= bound, (e, error, bound)
+            np.testing.assert_array_less(error, bound, err_msg=f"world {e}")
         else:
             np.testing.assert_allclose(g[e], expected, rtol=8.0e-5, atol=1.0e-6)
 
@@ -938,8 +940,7 @@ def test_converged_to_precision(test, device):
     """Differentiate stiff contact solves that converge to float32 precision.
 
     Each world's solve must converge, at least one through
-    `CONVERGED_TO_PRECISION` (these solves stagnated before it existed), and
-    every gradient must be valid. The `joint_f` pullback must match
+    `CONVERGED_TO_PRECISION`, and every gradient must be valid. The `joint_f` pullback must match
     h H(v*)⁻¹ seed with H assembled by the dense reference kernel and solved
     in float64, and each world's `joint_qd` pullback a central difference.
     """
@@ -1241,20 +1242,29 @@ def test_tendon(test, device):
     pos = u.drake.fixed_tendon_target_pos
     pos.requires_grad = True
     pos.fill_(0.4)
+    vel = u.drake.fixed_tendon_target_vel
+    vel.requires_grad = True
+    vel.fill_(0.2)
     x, y = m.state(requires_grad=True), m.state(requires_grad=True)
     x.joint_q.assign([0.1, 0.3])
     with wp.Tape() as tape:
         s.step(x, y, u, None, 0.01)
     w = np.array([1.0, -0.6], dtype=np.float32)
     tape.backward(grads={y.joint_qd: wp.array(w, device=device)})
-    plus = tendon_reference(p, 0.401)[0]
-    minus = tendon_reference(p, 0.399)[0]
+    plus = tendon_reference(p, 0.401, 0.2)[0]
+    minus = tendon_reference(p, 0.399, 0.2)[0]
     np.testing.assert_allclose(
         pos.grad.numpy(), [w @ (plus - minus) / 0.002], rtol=3e-6
     )
+    plus = tendon_reference(p, 0.4, 0.201)[0]
+    minus = tendon_reference(p, 0.4, 0.199)[0]
+    np.testing.assert_allclose(
+        vel.grad.numpy(), [w @ (plus - minus) / 0.002], rtol=3e-6
+    )
     for name, a in parameters.items():
-        plus = tendon_reference(dict(p, **{name: p[name] + 0.0001}), 0.4)[0]
-        minus = tendon_reference(dict(p, **{name: p[name] - 0.0001}), 0.4)[0]
+        plus = tendon_reference(dict(p, **{name: p[name] + 0.0001}), 0.4, 0.2)
+        minus = tendon_reference(dict(p, **{name: p[name] - 0.0001}), 0.4, 0.2)
+        plus, minus = plus[0], minus[0]
         np.testing.assert_allclose(
             a.grad.numpy(), [w @ (plus - minus) / 0.0002], rtol=1e-5
         )

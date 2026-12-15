@@ -163,7 +163,7 @@ def integrate_positions(
     state_out: State,
     v: wp.array,
     dof_kinematic: wp.array,
-    dt: float,
+    dt: ScalarInput,
 ) -> None:
     """Write q_{n+1} and v_{n+1} to `state_out`.
 

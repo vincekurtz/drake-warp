@@ -280,10 +280,15 @@ class StepTrace(RecordingTape):
         self.reverse_kernels[kernel] = record
 
     def borrow(self, *arrays):
+        """Let reverse kernels read `arrays` in place, without a snapshot.
+
+        Only for arrays the step never overwrites.
+        """
         for a in arrays:
             self.values[_array_key(a)] = a
 
     def new_version(self, *arrays):
+        """Forget earlier snapshots of `arrays`, which are being rewritten."""
         for a in arrays:
             self.values.pop(_array_key(a), None)
 
@@ -329,8 +334,7 @@ class StepTrace(RecordingTape):
         """Save a primal value before the solver reuses its storage."""
         nbytes = value.size * wp.types.type_size_in_bytes(value.dtype)
         # Every contiguous CUDA snapshot goes into the step's arena and is
-        # copied by the batched kernel, a few launches per step instead of one
-        # copy per array.
+        # copied by the batched kernel.
         if value.device.is_cuda and value.is_contiguous:
             offset = self.snapshot_bytes
             self.snapshot_bytes += (nbytes + 15) // 16 * 16
@@ -359,6 +363,12 @@ class StepTrace(RecordingTape):
         return wp.clone(value, requires_grad=False)
 
     def saved(self, value):
+        """Return the value a reverse kernel reads in place of `value`.
+
+        Arrays map to their borrowed array or one snapshot per version,
+        reshaped to `value`'s shape. Structs map field by field. Other
+        values pass through.
+        """
         if isinstance(value, wp.array):
             if not value.ptr or not value.size:
                 return value

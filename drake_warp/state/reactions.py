@@ -53,9 +53,8 @@ from drake_warp.solve import DrakeSolveResult
 wp.set_module_options({"enable_backward": False})
 
 
-# The ancestor walk is a function so that Warp's adjoint replays it as a
-# unit. Inlined in the kernel, its derivatives are lost (see
-# `test_force_observations`).
+# The ancestor walk is a function, which Warp's adjoint replays as a unit.
+# Warp does not differentiate a dynamic `while` loop in a kernel body.
 @wp.func
 def _acceleration(
     joint: int,
@@ -311,7 +310,7 @@ class BodyReactions:
         body_parent_f: wp.array | None,
         pairs: BodyPairSlots,
         solve_result: DrakeSolveResult,
-        dt: float,
+        dt: ScalarInput,
     ) -> None:
         """Write `body_qdd` and `body_parent_f`.
 

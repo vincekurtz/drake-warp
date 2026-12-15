@@ -180,6 +180,13 @@ def tau_level(
     body_ft_s: wp.array[wp.spatial_vector],
     tau: wp.array[wp.float32],
 ):
+    """Recorded per-level backward sweep of joint forces τ.
+
+    One thread per (articulation, lane) runs `_tau_joint` for the joints of
+    levels `first_level − [0, count)`, tip to root, with a warp barrier
+    between levels when several lanes share a level. A recorded step replays
+    this kernel in place of the tiled sweep, so its adjoint is per level.
+    """
     art, slot = wp.tid()
     for offset in range(count):
         level = first_level - offset
@@ -381,7 +388,17 @@ def _id_joint(
 
 
 @cache
-def make_id_level(revolute_only: bool, differentiate_anchor: bool):
+def make_id_level(revolute_only: bool, differentiate_child_frame: bool):
+    """Build the recorded per-level forward sweep of pose and velocity.
+
+    One thread per (articulation, lane) runs `_id_joint` for the joints of
+    levels `first_level + [0, count)`, root to tip, with a warp barrier
+    between levels when several lanes share a level. A recorded step replays
+    this kernel in place of the tiled sweep, so its adjoint is per level.
+    With `differentiate_child_frame`, the X_BM = I shortcuts are disabled so
+    `joint_X_c` receives gradients.
+    """
+
     @wp.kernel(enable_backward=True, module="unique")
     def id_level(
         level_joints: wp.array[int],
@@ -437,7 +454,7 @@ def make_id_level(revolute_only: bool, differentiate_anchor: bool):
                     joint_S_s,
                     body_v_s,
                     body_a_s,
-                    wp.static(not differentiate_anchor),
+                    wp.static(not differentiate_child_frame),
                 )
 
     return id_level

@@ -69,7 +69,18 @@ class FreeMotion(FreeMotionTopologyMixin):
         return self.model.device
 
     def recording_workspace(self, trace, *, reactions, jacobian):
-        """Seat the private sweep buffers and register their reverse kernels."""
+        """Seat the private sweep buffers and register their reverse kernels.
+
+        Args:
+            trace: The step's `StepTrace`.
+            reactions: Whether the step computes body reactions, which then
+                need their own snapshot of the spatial inertias.
+            jacobian: Whether the step records the Jacobian assembly; if not,
+                its kernels are omitted and J is read in place.
+
+        Returns:
+            The `private_workspace` context for the overwritten buffers.
+        """
         trace.borrow(
             self.tree_articulation_first,
             self.tree_articulation_joints,
@@ -148,7 +159,8 @@ class FreeMotion(FreeMotionTopologyMixin):
 
         Args:
             state: Newton state, updated in place.
-            body_velocity: Optional destination for the computed body velocity.
+            body_velocity: Optional [body_count] destination for V_WBcm_W
+                [m/s; rad/s].
             trace: Recorder retaining the input-time scratch for backward.
         """
         if trace is not None:

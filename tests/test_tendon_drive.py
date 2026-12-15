@@ -29,7 +29,7 @@ import warp as wp
 from newton import ModelFlags
 
 from drake_warp import SolverDrake
-from drake_warp.constraints.dof.tendons import actuator_terms
+from drake_warp.constraints.dof.actuator import actuator_terms
 from drake_warp.params import DrakeParams
 from unittest_utils import add_function_test, get_test_devices
 

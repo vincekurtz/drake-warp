@@ -1,6 +1,19 @@
-"""Effort-limited implicit actuator shared by joint and tendon drives."""
+"""Effort-limited implicit actuator shared by joint and tendon drives.
+
+At actuator velocity x, the drive applies the force or torque
+f(x) = clamp(u − K x, lo, hi), with u the open-loop target term and K ≥ 0
+the implicit gain. Over one step of length h it contributes
+
+    γ_a = h f(x)                       impulse [N·s or N·m·s]
+    G_a = −dγ_a/dx                     h K inside [lo, hi], else 0
+    ℓ_a(x), with dℓ_a/dx = −γ_a        convex potential [J]
+
+`drives.py` and `tendons.py` add these to their rows.
+"""
 
 import warp as wp
+
+wp.set_module_options({"enable_backward": False})
 
 
 @wp.func
@@ -14,7 +27,9 @@ def actuator_terms(
 ) -> wp.vec3:
     """Return (γ_a, G_a, ℓ_a) of the clamped drive at actuator velocity x.
 
-    Requires K ≥ 0 and lo ≤ hi, under which ℓ_a is convex in x.
+    Requires K ≥ 0 and lo ≤ hi, under which ℓ_a is convex in x. With
+    lo = hi, for example a zero effort limit, the force is constant and the
+    row has no curvature.
     """
     if lo == hi:
         gamma = dt * lo

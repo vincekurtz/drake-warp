@@ -21,7 +21,7 @@ for unit coefficients. The row's impulse and potential are
     γ_c = h clamp(f(v_c), -e, e) - h d v_c,
     ℓ_c = ℓ_a(v_c) + ½ h d v_c²,
 
-where ℓ_a is the effort-limited drive potential of `drives.py`
+where ℓ_a is the effort-limited drive potential of `actuator.py`
 (`actuator_terms`), and G_c = G_a + h d.
 
 Convexity. dℓ_a/dv_c = -h clamp(u - K v_c, -e, e) is nondecreasing in v_c
@@ -312,6 +312,5 @@ class TendonDrive(CliqueConstraint):
 __all__ = [
     "TendonData",
     "TendonDrive",
-    "actuator_terms",
     "register_tendon_attributes",
 ]

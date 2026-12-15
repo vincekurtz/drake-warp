@@ -207,8 +207,8 @@ def test_each_stop_criterion_fires_in_isolation(test, device):
     np.testing.assert_array_equal(converged, [0, 1, 1, 1, 1, 0, 0, 0, 1, 0])
     test.assertEqual(count, 3)
 
-    # A differentiable solve can require stationarity even after a small
-    # decrement (row 3) or step (row 8). The gradient test still exits.
+    # With stationarity required, a small decrease (row 3) or step (row 8)
+    # no longer stops a solve. The gradient criterion still stops row 2.
     _, _, active, converged, _, _ = _launch_update_active(
         device,
         max_iterations=5,
@@ -315,7 +315,7 @@ def test_floor_step_after_a_small_decrement_converges_to_precision(
     )
     test.assertEqual(count, 1)
 
-    # Without the requirement, test 2 converges row 0 before the floor.
+    # Without the requirement, the decrease criterion converges row 0.
     _, _, _, converged, _, _, status = _launch_update_active(
         device,
         max_iterations=5,
