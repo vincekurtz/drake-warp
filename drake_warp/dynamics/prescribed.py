@@ -363,6 +363,7 @@ class PrescribedRootMotion:
         if not self.active:
             return
         if world_mask is None:
+            self.recorded_anchor = None
             self.primed.zero_()
             self.joint_twist.zero_()
             self.motion_seen.zero_()

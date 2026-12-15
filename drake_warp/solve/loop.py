@@ -756,7 +756,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
             inputs=[
                 self.dof_per_env,
                 self.slots,
-                dt,
+                scalar_input(dt),
                 float(alpha_max),
                 float(ls_tolerance),
                 int(max_ls_iterations),

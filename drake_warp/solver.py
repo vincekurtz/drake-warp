@@ -412,6 +412,7 @@ class SolverDrake(SolverBase, CouplingInterface):
             enabled: Whether the coupler may repeat a step from its input state.
         """
         roots = self.dynamics.prescribed
+        self._coupling_anchor = None
         self._coupling_history = (
             tuple(
                 (a, wp.clone(a))
@@ -433,7 +434,8 @@ class SolverDrake(SolverBase, CouplingInterface):
             iteration_restart: Whether the coupler restored its input state.
             dt: Time step [s], or zero during reset.
         """
-        if iteration_restart and dt > 0.0:
+        if iteration_restart and dt > 0.0 and self._coupling_history:
+            self.dynamics.prescribed.recorded_anchor = self._coupling_anchor
             for live, saved in self._coupling_history:
                 wp.copy(live, saved)
         if iteration_restart or int(flags) & int(StateFlags.JOINT_QD):
@@ -448,6 +450,7 @@ class SolverDrake(SolverBase, CouplingInterface):
         Call this after graph capture so that the steps run during capture
         do not affect the first replay.
         """
+        self._coupling_anchor = None
         self.last_contacts = None
         self.last_dynamics_result = None
         self.last_gradient_status = None
@@ -669,8 +672,10 @@ class SolverDrake(SolverBase, CouplingInterface):
         self.last_contacts = contacts
         target_q, target_qd = resolve_joint_targets(control)
 
-        for live, saved in self._coupling_history:
-            wp.copy(saved, live)
+        if self._coupling_history:
+            self._coupling_anchor = self.dynamics.prescribed.recorded_anchor
+            for live, saved in self._coupling_history:
+                wp.copy(saved, live)
         self.dynamics.compute(state_in, control, dt)
         self.body_pair_constraints.build(
             BodyPairBuildContext(contacts=contacts, dt=dt)

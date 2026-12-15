@@ -300,6 +300,37 @@ def test_anchor_history(test, device):
             )
 
 
+def test_recorded_restart(test, device):
+    """Both coupled trials difference the root against the same anchor."""
+    m = fixtures.pendulum_pd(device=device).newton_model
+    m.joint_X_p.requires_grad = True
+    solver = SolverDrake(m)
+    solver.coupling_notify_iteration_restarts(True)
+    x, y, trial, accepted = (m.state(requires_grad=True) for _ in range(4))
+    h = 0.01
+    solver.step(x, y, None, None, h)
+    poses = m.joint_X_p.numpy().copy()
+    poses[0, 0] += h
+    m.joint_X_p.assign(poses)
+    with wp.Tape() as tape:
+        solver.step(y, trial, None, None, h)
+        solver.coupling_notify_input_state_update(
+            y, newton.StateFlags.JOINT_QD, iteration_restart=True, dt=h
+        )
+        solver.step(y, accepted, None, None, h)
+    np.testing.assert_allclose(accepted.body_qd.numpy(), trial.body_qd.numpy())
+    seed = np.zeros((m.body_count, 6), dtype=np.float32)
+    seed[0, 0] = 1
+    tape.backward(
+        grads={
+            accepted.body_qd: wp.array(
+                seed, dtype=wp.spatial_vector, device=device
+            )
+        }
+    )
+    np.testing.assert_allclose(m.joint_X_p.grad.numpy()[0, 0], 1 / h, rtol=1e-5)
+
+
 def test_joint_geometry(test, device):
     m = fixtures.pendulum_pd(device=device).newton_model
     x, y = m.state(), m.state(requires_grad=True)
@@ -1361,6 +1392,7 @@ for case in [
     test_global_parameters,
     test_time_step,
     test_anchor_history,
+    test_recorded_restart,
     test_sliding_spring_parameters,
     test_rollout,
     test_repeated_articulation_pullback,
