@@ -1,4 +1,4 @@
-"""Shared two-body experiment, differentiable rollout and playback.
+"""Batched differentiable rollouts and two-ball playback.
 
 The orange striker and blue ball float in zero gravity. Only the striker
 is actuated. Both spheres have a piecewise linear pressure field, so moving
@@ -16,6 +16,7 @@ from drake_warp import (
     GradientStatus,
     HydroelasticPipeline,
     SolverDrake,
+    SolveStatus,
 )
 
 wp.set_module_options({"enable_backward": False})
@@ -30,8 +31,6 @@ MASS = 0.4  # nominal mass of each body [kg]
 def make_model():
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     SolverDrake.register_custom_attributes(builder)
-    # Independent mass properties let us calibrate a collision shell's
-    # attachment without moving the body's center of mass.
     cfg = builder.ShapeConfig(density=0.0, mu=0.0)
     for x, angle, color in (
         (-0.112, 0.34, (1.0, 0.45, 0.1)),
@@ -73,31 +72,38 @@ def position_loss(
     wp.atomic_add(loss, 0, scale * wp.dot(error, error))
 
 
-class Impact:
-    """Fit parameter pairs by single shooting.
+class Rollout:
+    """Fit parameter pairs to one or more batched trajectories.
 
     Subclasses bind optimizer variables with `assign` and return the matching
     scaled array gradients with `gradient`. The objective is mean squared
     position error in cm². Every evaluation regenerates all contact faces.
     """
 
-    def __init__(self):
-        self.model = m = make_model()
+    fd_step = float(np.cbrt(np.finfo(np.float32).eps))
+
+    def __init__(self, model, steps, h, *, requires_grad=True, **settings):
+        self.model = m = model
+        self.h = h
         self.hydro = HydroelasticPipeline(m)
         self.solver = SolverDrake(
             m,
             config=DrakeParams(
                 max_rigid_contacts=self.hydro.max_contacts_per_world,
                 require_stationarity=True,
+                **settings,
             ),
         )
-        self.states = [m.state(requires_grad=True) for _ in range(STEPS + 1)]
-        self.contacts = [
-            self.hydro.contacts(requires_grad=True) for _ in range(STEPS)
+        self.states = [
+            m.state(requires_grad=requires_grad) for _ in range(steps + 1)
         ]
-        self.controls = [None] * STEPS
+        self.contacts = [
+            self.hydro.contacts(requires_grad=requires_grad)
+            for _ in range(steps)
+        ]
+        self.controls = [None] * steps
         self.loss = wp.zeros(1, requires_grad=True)
-        self.status = wp.zeros(STEPS, dtype=int)
+        self.status = wp.zeros((steps, m.world_count), dtype=int)
         self.graph = None
 
     def positions(self):
@@ -111,8 +117,11 @@ class Impact:
         for t, c in enumerate(self.contacts):
             y = self.states[t + 1]
             self.hydro.collide(x, c)
-            self.solver.step(x, y, self.controls[t], c, H)
-            statuses.append(self.solver.last_gradient_status)
+            self.solver.step(x, y, self.controls[t], c, self.h)
+            if self.solver.last_gradient_status is None:
+                wp.copy(self.status[t], self.solver.last_solve_result.ls_status)
+            else:
+                statuses.append(self.solver.last_gradient_status)
             x = y
         return statuses
 
@@ -141,7 +150,7 @@ class Impact:
         tape.zero()
         tape.backward(self.loss)
         for t, status in enumerate(statuses):
-            wp.copy(self.status, status, dest_offset=t)
+            wp.copy(self.status[t], status)
         self.tape = tape  # Keep snapshots alive for graph replay.
 
     def evaluate(self, x, *, backward=True):
@@ -160,14 +169,17 @@ class Impact:
         else:
             self.differentiate()
         value = float(self.loss.numpy()[0])
-        if not backward:
-            return value
-        for t, status in enumerate(self.status.numpy()):
-            if status < 0:
-                raise FloatingPointError(
-                    f"Step {t} failed with {GradientStatus(status).name}"
-                )
-        return value, self.gradient()
+        self.check_status(GradientStatus if backward else SolveStatus)
+        return (value, self.gradient()) if backward else value
+
+    def check_status(self, codes):
+        status = self.status.numpy()
+        if (status < 0).any():
+            t, world = np.argwhere(status < 0)[-1]
+            code = codes(status[t, world]).name
+            raise FloatingPointError(
+                f"Step {t}, world {world} failed with {code}"
+            )
 
     def check_gradient(self):
         x = self.initial
@@ -179,7 +191,7 @@ class Impact:
             direction[i::2] = 1.0
             direction /= np.linalg.norm(direction)
             # Balance float32 roundoff and central difference truncation.
-            eps = float(np.cbrt(np.finfo(np.float32).eps))
+            eps = self.fd_step
             plus = self.evaluate(x + eps * direction, backward=False)
             minus = self.evaluate(x - eps * direction, backward=False)
             fd = (plus - minus) / (2 * eps)

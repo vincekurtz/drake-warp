@@ -1,1 +1,1 @@
-"""Single-shooting optimization through hydroelastic impact."""
+"""Trajectory optimization and system identification with contact."""

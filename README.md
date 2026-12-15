@@ -87,24 +87,30 @@ uv run --extra examples python examples/newton_example_shim.py robot_anymal_d
 
 ### Trajectory optimization and system identification
 
-Two examples use the same [24-step impact simulation](examples/trajopt/impact.py).
-An orange striker hits a blue ball in zero gravity. Both examples record
-hydroelastic collision and the implicit solve on one Warp tape and pass
-the loss and gradient to SciPy’s L-BFGS-B optimizer. On CUDA devices with
-memory pools, they capture the forward and backward passes for graph replay.
+Both examples record hydroelastic collision and the implicit solve on
+one Warp tape and pass the loss and gradient to SciPy’s L-BFGS-B optimizer.
+On CUDA devices with memory pools, they capture the forward and backward
+passes for graph replay.
 
 - [Trajectory optimization](examples/trajopt/trajectory.py) chooses four
-  12 ms pushes on the striker, each bounded to ±20 N per axis. The goal
-  is to move the blue ball 45 mm forward and 10 mm up in 96 ms.
-- [System identification](examples/trajopt/system_id.py) applies a known
-  8 N push and records both body positions with 0.1 mm Gaussian noise.
-  It estimates the striker’s mass and the vertical offset of the blue
-  ball’s collision shell from its center of mass. The offset affects the
-  observations only through contact geometry.
+  12 ms pushes on an orange striker, each bounded to ±20 N per axis. The
+  goal is to move a blue ball 45 mm forward and 10 mm up in 96 ms in zero
+  gravity. The viewer shows the predicted path in white and goal in green.
+- [System identification](examples/trajopt/system_id.py) fits a uniform
+  block’s mass and a shared block–ground friction coefficient across four
+  throws with different orientations and spins. A known 50 ms force makes
+  mass observable. Sliding and tumbling reveal friction. Each 50 ms clip
+  starts at the exact synthetic pose and velocity, and the loss uses
+  positions with 0.5 mm Gaussian noise. The first 550 ms supply 44 clips
+  simulated in parallel. The final 450 ms test the prediction from launch
+  without any state resets.
 
-Run from the repository root. The viewer draws the simulated paths in
-white and the target or observations in green, projected in front of the
-balls.
+The block replay alternates between the initial guess and the fit. The
+striped orange block is the simulation. The translucent blue block and
+dotted path show the noise-free reference. In the GL side panel, **Compare**
+toggles the parameters at the current time and **Next throw** skips ahead.
+
+Run from the repository root.
 
 ```sh
 uv run --extra examples python -m examples.trajopt.trajectory
@@ -113,7 +119,8 @@ uv run --extra examples python -m examples.trajopt.system_id
 
 Append `--viewer null --num-frames 80 --test` to run headlessly, compare
 each parameter type against central differences with fresh collisions,
-and check the final estimates or target error. Use `--iterations` to
+and check the final estimates or target error. Use `--num-frames 960`
+for a full cycle of all four throws. Use `--iterations` to
 change the optimization budget (default 15). See
 [Differentiating a rollout](#differentiating-a-rollout) for the tape setup.
 

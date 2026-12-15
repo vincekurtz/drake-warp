@@ -8,18 +8,18 @@ optimizer chooses four piecewise constant forces in the x-z plane.
 import numpy as np
 import warp as wp
 
-from .impact import HEIGHT, Impact, run
+from .impact import HEIGHT, STEPS, H, Rollout, make_model, run
 
 GOAL = np.array([0.045, 0.0, HEIGHT + 0.010])  # m
 FORCE = 10.0  # N per unit optimization variable
 HOLD = 3  # steps per force
 
 
-class Shot(Impact):
+class Shot(Rollout):
     parameters = ("Horizontal force", "Vertical force")
 
     def __init__(self):
-        super().__init__()
+        super().__init__(make_model(), STEPS, H)
         self.targets = wp.array(GOAL.reshape(1, 1, 3), dtype=wp.vec3)
         self.initial = np.tile([0.65, 0.0], 4)
         self.bounds = [(-2.0, 2.0)] * len(self.initial)
