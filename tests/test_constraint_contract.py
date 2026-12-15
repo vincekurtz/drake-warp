@@ -29,6 +29,7 @@ from drake_warp.constraints.base import (
     make_payload_struct,
 )
 from drake_warp.constraints.contact.constraint import ContactConstraint
+from drake_warp.constraints.dof.bam import BamDrive
 from drake_warp.constraints.dof.base import CliqueConstraint, DofConstraint
 from drake_warp.constraints.dof.couplers import MimicCoupler
 from drake_warp.constraints.dof.drives import JointDrive
@@ -48,6 +49,7 @@ PARAMS = DrakeParams(max_rigid_contacts=16)
 
 # Every constraint type DrakeWarp ships, whether or not a given model has one.
 ALL_TYPES = (
+    BamDrive,
     JointDrive,
     JointLimit,
     JointFriction,

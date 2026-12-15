@@ -36,6 +36,61 @@ from drake_warp.intake.maps import model_can_have_drive_terms
 wp.set_module_options({"enable_backward": False})
 
 
+@wp.func
+def drive_command(ctx: DofBuildContext, dof: int) -> wp.vec2:
+    """Return K and u for the unclamped PD command u − K v."""
+    mode = ctx.joint_target_mode[dof]
+    if mode == ctx.mode_none or mode == JointTargetMode.EFFORT:
+        return wp.vec2(0.0)
+
+    # DOF order is Newton's throughout, so a DOF indexes its own entry
+    # of the model's per-DOF PD arrays.
+    kp = wp.float32(ctx.joint_target_ke[dof])
+    kd = wp.float32(ctx.joint_target_kd[dof])
+    if mode == JointTargetMode.VELOCITY:
+        kp = wp.float32(0.0)
+    coord = ctx.dof_coord_index[dof]
+    if coord < 0 and kp > wp.float32(0.0):
+        return wp.vec2(0.0)  # Position gain needs a coordinate.
+
+    K = ctx.dt * kp + kd
+
+    q0 = wp.float32(0.0)
+    qd = wp.float32(0.0)
+    if coord >= 0:
+        q0 = ctx.joint_q[coord]
+        qd = wp.float32(ctx.joint_target_q[coord])
+    vd = wp.float32(0.0)
+    if mode != JointTargetMode.POSITION:
+        vd = wp.float32(ctx.joint_target_vel[dof])
+    u0 = wp.float32(ctx.joint_act[dof])
+    return wp.vec2(K, kp * (qd - q0) + kd * vd + u0)
+
+
+@wp.func
+def drive_terms(K: float, u: float, e: float, vc: float, dt: float) -> wp.vec3:
+    y = -K * vc + u
+    if K == wp.float32(0.0):
+        gamma = dt * wp.clamp(u, -e, e)
+        return wp.vec3(gamma, wp.float32(0.0), -gamma * vc)
+
+    gamma = wp.float32(0.0)
+    hdiag = wp.float32(0.0)
+    cost = wp.float32(0.0)
+    if y < -e:
+        gamma = -dt * e
+        cost = gamma * (y + wp.float32(0.5) * e) / K
+    elif y > e:
+        gamma = dt * e
+        cost = gamma * (y - wp.float32(0.5) * e) / K
+    else:
+        gamma = dt * y
+        hdiag = dt * K
+        cost = wp.float32(0.5) * y * y * dt / K
+
+    return wp.vec3(gamma, hdiag, cost)
+
+
 @wp.struct
 class DriveData:
     """Drive rows, one per (env, DOF), arrays of shape [E, N].
@@ -124,37 +179,17 @@ class JointDrive(DofConstraint):
             if d.enabled[0] == 0 or ctx.targets_present == 0:
                 return
             dof = env * ctx.dof_per_env + i
-            mode = ctx.joint_target_mode[dof]
-            if mode == ctx.mode_none or mode == JointTargetMode.EFFORT:
+            if ctx.bam_mask and ctx.bam_mask[dof] != 0:
                 return
-
-            # DOF order is Newton's throughout, so a DOF indexes its own entry
-            # of the model's per-DOF PD arrays.
-            kp = wp.float32(ctx.joint_target_ke[dof])
-            kd = wp.float32(ctx.joint_target_kd[dof])
-            if mode == JointTargetMode.VELOCITY:
-                kp = wp.float32(0.0)
-            coord = ctx.dof_coord_index[dof]
-            if coord < 0 and kp > wp.float32(0.0):
-                return  # Position gain needs a coordinate.
-
-            K = ctx.dt * kp + kd
-
-            q0 = wp.float32(0.0)
-            qd = wp.float32(0.0)
-            if coord >= 0:
-                q0 = ctx.joint_q[coord]
-                qd = wp.float32(ctx.joint_target_q[coord])
-            vd = wp.float32(0.0)
-            if mode != JointTargetMode.POSITION:
-                vd = wp.float32(ctx.joint_target_vel[dof])
-            u0 = wp.float32(ctx.joint_act[dof])
+            command = drive_command(ctx, dof)
+            K = command[0]
+            u0 = command[1]
             if K == wp.float32(0.0) and u0 == wp.float32(0.0):
                 return
 
             d.active[env, i] = 1
             d.K[env, i] = K
-            d.b[env, i] = kp * (qd - q0) + kd * vd + u0
+            d.b[env, i] = u0
             d.e[env, i] = wp.float32(ctx.joint_effort_limit[dof])
 
         return build
@@ -172,26 +207,7 @@ class JointDrive(DofConstraint):
 
             K = d.K[env, i]
             e = d.e[env, i]
-            y = -K * vc + d.b[env, i]
-            if K == wp.float32(0.0):
-                gamma = dt * wp.clamp(d.b[env, i], -e, e)
-                return wp.vec3(gamma, wp.float32(0.0), -gamma * vc)
-
-            gamma = wp.float32(0.0)
-            hdiag = wp.float32(0.0)
-            cost = wp.float32(0.0)
-            if y < -e:
-                gamma = -dt * e
-                cost = gamma * (y + wp.float32(0.5) * e) / K
-            elif y > e:
-                gamma = dt * e
-                cost = gamma * (y - wp.float32(0.5) * e) / K
-            else:
-                gamma = dt * y
-                hdiag = dt * K
-                cost = wp.float32(0.5) * y * y * dt / K
-
-            return wp.vec3(gamma, hdiag, cost)
+            return drive_terms(K, d.b[env, i], e, vc, dt)
 
         return terms
 

@@ -140,6 +140,46 @@ Each step solves a strictly convex problem for the next-step generalized velocit
 The implementation departs from Drake's ICF in a few deliberate ways, listed
 in [AGENTS.md](AGENTS.md#deliberate-differences-from-drake-icf).
 
+### Implicit BAM actuators
+
+Configure [BAM gearbox friction](https://bam.readthedocs.io/en/latest/theory/models.html)
+on scalar tree DOFs. Each entry replaces that DOF's PD drive and uses the
+same Newton target modes, gains, feedforward and output effort limit.
+For example, on a revolute DOF with a position target, these illustrative
+coefficients give an M4 gearbox with a 5 ms motor response time.
+
+```python
+from drake_warp import BamActuator, DrakeParams, SolverDrake
+
+servo = BamActuator(
+    dof=0, time_constant=0.005, kv=0.01, kc=0.05,
+    kcs=0.02, velocity_scale=0.2, alpha=2.0,
+    km=0.03, ke=0.03, kms=0.01, kes=0.01,
+)
+solver = SolverDrake(model, config=DrakeParams(bam=(servo,)))
+```
+
+Indices are global, so configure each replica. Set unused coefficients to
+zero. Equal motor and external gains give symmetric load dependence (M3/M4).
+Independent gains give M5 and quadratic gains enable M6. Newton's
+`joint_damping` and `joint_friction` remain additive. Avoid counting the same
+gearbox losses twice. Use Newton's armature for reflected inertia.
+
+Following [CENIC §V-C](https://arxiv.org/pdf/2511.08771), the solver eliminates
+the motor state z before the velocity solve. For response time T and
+PD command u − K v evaluated at q_n + h v and v, the implicit update is
+
+    z_next(v) = (T z_n + h (u − K v)) / (T + h).
+
+The solver clamps the output effort and stores the pre-limit state in
+`solver.bam_motor_state` using the final velocity. T defaults to zero,
+giving instantaneous PD. In NONE and EFFORT modes the command is zero.
+`joint_f` remains a separate applied force. The dry friction budget uses
+the limited prediction at input speed and the previous step's external
+load. Holding that budget fixed keeps the solve convex. Viscous drag and
+regularized dry friction act at the solved speed. Reset clears motor and
+load history, including on selected worlds. Integration remains fixed-step.
+
 ## Model attributes
 
 DrakeWarp reads Newton's generic model, state, and control fields as inputs. 

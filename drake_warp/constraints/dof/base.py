@@ -60,6 +60,9 @@ class DofBuildContext:
     # 1/A_ii, [E, N] [1/kg or 1/(kg·m²)]: the DOF rows' weight w.
     a_inv_diag: wp.array2d[wp.float32]
 
+    bam_mask: wp.array[int]
+    joint_qd: wp.array[float]
+
     # Actuation (PD drives).
     joint_target_mode: wp.array[int]
     joint_target_ke: wp.array[float]

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import warp as wp
 from newton import JointTargetMode
 
+from drake_warp.constraints.dof.bam import BamDrive
 from drake_warp.constraints.dof.base import DofBuildContext, DofConstraintSet
 from drake_warp.constraints.dof.couplers import MimicCoupler
 from drake_warp.constraints.dof.drives import JointDrive
@@ -175,9 +176,11 @@ class DrakeConvexSolve(SolveBuffersMixin):
         # `check_supported_constraints` has already rejected every unsupported
         # mimic, so a `None` from `mimic_index_maps` means the model authored
         # none.
+        self.bam = BamDrive(self.model, config.bam) if config.bam else None
         self.constraints = DofConstraintSet(
             [
                 JointDrive(self.model),
+                *([self.bam] if self.bam is not None else []),
                 JointLimit(self.model, self.limit_supported),
                 JointFriction(self.model),
                 JointSpring(self.model),
@@ -850,6 +853,9 @@ class DrakeConvexSolve(SolveBuffersMixin):
         ctx.dof_kinematic = self.dof_kinematic
         ctx.limit_supported = self.limit_supported
 
+        ctx.joint_qd = self.free_motion.joint_qd_input
+        if self.bam is not None:
+            ctx.bam_mask = self.bam.mask
         ctx.joint_q = self.free_motion.joint_q_input
         ctx.a_inv_diag = self.a_inv_diag
 

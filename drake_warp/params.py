@@ -32,12 +32,59 @@ def require_finite_float32(value: Real, name: str) -> None:
 
 
 @dataclass(frozen=True, kw_only=True)
+class BamActuator:
+    """BAM gearbox and motor on one global Newton DOF.
+
+    All coefficients are nonnegative. For rotation, `time_constant` is the
+    motor torque response time [s] (zero gives instantaneous PD), `kv` is
+    viscous damping [N·m·s/rad], `kc` and `kcs` are dry friction and its
+    Stribeck increment [N·m]. `velocity_scale` [rad/s] and `alpha` [-]
+    are positive. Motor and external load gains `km`, `ke`, `kms`, `kes`
+    are dimensionless, and quadratic gains `kmq`, `keq` are in 1/(N·m).
+    For translation substitute N for N·m and m for rad.
+    """
+
+    dof: int
+    time_constant: float = 0.0
+    kv: float = 0.0
+    kc: float = 0.0
+    kcs: float = 0.0
+    velocity_scale: float = 1.0
+    alpha: float = 1.0
+    km: float = 0.0
+    ke: float = 0.0
+    kms: float = 0.0
+    kes: float = 0.0
+    kmq: float = 0.0
+    keq: float = 0.0
+
+    def __post_init__(self):
+        if (
+            isinstance(self.dof, bool)
+            or not isinstance(self.dof, Integral)
+            or self.dof < 0
+        ):
+            raise ValueError("BAM dof must be a nonnegative integer")
+        for name, value in vars(self).items():
+            if name == "dof":
+                continue
+            require_finite_float32(value, name)
+            if value < 0 or (
+                value == 0 and name in ("velocity_scale", "alpha")
+            ):
+                raise ValueError(f"Invalid BAM {name} = {value}")
+
+
+@dataclass(frozen=True, kw_only=True)
 class DrakeParams:
     """Solver parameters for the :class:`SolverDrake` physics engine.
 
     Real-valued settings must be finite in float32 and must not round from a
     nonzero value to zero.
     """
+
+    bam: tuple[BamActuator, ...] = ()
+    """BAM replacements for scalar tree DOF drives, one per global DOF."""
 
     # ---- Contact law ---------------------------------------------------
 
@@ -147,6 +194,12 @@ class DrakeParams:
     """Per-world rigid-contact budget [-]; `None` sizes it from the model."""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.bam, tuple) or not all(
+            isinstance(a, BamActuator) for a in self.bam
+        ):
+            raise ValueError("bam must be a tuple of BamActuator instances")
+        if len({a.dof for a in self.bam}) != len(self.bam):
+            raise ValueError("Duplicate BAM dof")
         if not isinstance(self.use_shape_materials, bool):
             raise ValueError("use_shape_materials must be a bool.")
         positive_fields = (

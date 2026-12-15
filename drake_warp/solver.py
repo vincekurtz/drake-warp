@@ -359,7 +359,7 @@ class SolverDrake(SolverBase, CouplingInterface):
         # bool [body_count]: formulation applicability, updated only when
         # body reactions are requested; independent of solve convergence.
         self.body_reaction_supported = self.body_reactions.supported
-        # The `joint_external_f` observable; launches only when requested.
+        self._bam = self.convex_solve.bam
         self.joint_external_force = JointExternalForce(
             self.free_motion, self.convex_solve.constraints
         )
@@ -377,6 +377,16 @@ class SolverDrake(SolverBase, CouplingInterface):
         self._coupling_history = ()
         self.reset_runtime_state()
 
+    @property
+    def bam_motor_state(self):
+        """Solver-owned pre-limit motor effort [N or N·m] in global DOF order.
+
+        None without BAM. Both reset methods zero motor and load history
+        in selected worlds. Seed this array in place after reset if needed.
+        Every step or graph replay updates it from the solved velocity.
+        """
+        return self._bam.data.motor if self._bam is not None else None
+
     @override
     def coupling_notify_iteration_restarts(self, enabled: bool) -> None:
         """Configure history storage for coupled iterations.
@@ -393,6 +403,12 @@ class SolverDrake(SolverBase, CouplingInterface):
             if enabled and roots.active
             else ()
         )
+
+        if enabled and self._bam is not None:
+            self._coupling_history += tuple(
+                (a, wp.clone(a))
+                for a in (self._bam.data.motor, self._bam.data.load)
+            )
 
     @override
     def coupling_notify_input_state_update(
@@ -416,7 +432,7 @@ class SolverDrake(SolverBase, CouplingInterface):
         """Restore the solver's history to its just-constructed state.
 
         Sets the velocity warm start to `model.joint_qd`, clears the
-        prescribed-root pose history, and drops references to previous
+        prescribed-root and BAM histories, and drops references to previous
         results. No `State` is modified; use `reset` to reseed from a state.
         Call this after graph capture so that the steps run during capture
         do not affect the first replay.
@@ -427,6 +443,8 @@ class SolverDrake(SolverBase, CouplingInterface):
         self._last_dt = 0.0
         wp.copy(dest=self.convex_solve.v_flat, src=self.model.joint_qd)
         self.dynamics.reset_prescribed_motion()
+        if self._bam is not None:
+            self._bam.reset()
 
     @override
     def reset(
@@ -437,6 +455,7 @@ class SolverDrake(SolverBase, CouplingInterface):
     ) -> None:
         """Reset joint state in selected worlds and reseed solver history.
 
+        BAM motor and load histories are cleared in selected worlds.
         In each selected world, the joint fields chosen by `flags` are
         restored from the model defaults, the velocity warm start is set to
         the resulting `joint_qd`, and the prescribed-root pose history is
@@ -466,6 +485,8 @@ class SolverDrake(SolverBase, CouplingInterface):
             raise ValueError("'state' argument is required.")
         world_mask = self._normalize_reset_world_mask(world_mask)
         self.dynamics.reset_prescribed_motion(world_mask)
+        if self._bam is not None:
+            self._bam.reset(world_mask)
 
         model = self.model
         flags_value = int(StateFlags.ALL if flags is None else flags)
@@ -516,6 +537,9 @@ class SolverDrake(SolverBase, CouplingInterface):
         observables: SolverBase.Observables | None = None,
     ) -> None:
         """Advance the simulation by one time step.
+
+        BAM drives advance `bam_motor_state` implicitly with the solved
+        velocity and retain the external load for the next friction budget.
 
         Solves for v_{n+1}, warm-started from the previous step's solution,
         then integrates q_{n+1} = q_n + h N(q_n) v_{n+1} and updates body
@@ -607,15 +631,22 @@ class SolverDrake(SolverBase, CouplingInterface):
         )
         self._mirror_state_attribute(state_out, "body_qdd", body_qdd)
         self._mirror_state_attribute(state_out, "body_parent_f", body_parent_f)
-        if observables is not None and observables.is_requested(
+        requested = observables is not None and observables.is_requested(
             self.ObservableKind.JOINT_EXTERNAL_F
-        ):
-            self.joint_external_force.compute(
-                observables.joint_external_f,
-                dyn_result,
-                solve_result,
-                float(dt),
+        )
+        if requested or self._bam is not None:
+            load = (
+                self._bam.data.load
+                if self._bam is not None
+                else observables.joint_external_f
             )
+            self.joint_external_force.compute(
+                load, dyn_result, solve_result, float(dt)
+            )
+            if self._bam is not None:
+                self._bam.advance(solve_result.v_env)
+                if requested:
+                    wp.copy(observables.joint_external_f, load)
 
         integrate_positions(
             self.model,
