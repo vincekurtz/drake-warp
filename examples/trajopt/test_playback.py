@@ -7,6 +7,8 @@ from unittest.mock import Mock
 import numpy as np
 import warp as wp
 
+from .bounce import STEPS as BOUNCE_STEPS
+from .bounce import Replay
 from .impact import STEPS, Playback
 from .system_id import STEPS as TOSS_STEPS
 from .system_id import THROWS, N, TossPlayback
@@ -72,3 +74,26 @@ class TestPlayback(unittest.TestCase):
                 ui.button.side_effect = [False, True]
                 playback.gui(ui)
             self.assertEqual(playback.current(), (0, 0, 0))
+
+    def test_bounce_history(self):
+        with wp.ScopedDevice("cpu"):
+            poses = wp.zeros(BOUNCE_STEPS + 1, dtype=wp.transform)
+            state = SimpleNamespace(body_q=wp.empty(1, dtype=wp.transform))
+            viewer = Mock()
+            task = SimpleNamespace(
+                model=SimpleNamespace(state=lambda: state),
+                history=[(1.0, poses), (0.0, poses)],
+            )
+            replay = Replay(viewer, task)
+            for frame, hidden in [(1, True), (Replay.frames + 1, False)]:
+                replay.frame = frame
+                replay.render()
+                self.assertEqual(
+                    viewer.log_lines.call_args.kwargs["hidden"], hidden
+                )
+                for call in viewer.log_lines.call_args_list:
+                    count = len(call.args[1])
+                    self.assertEqual(count, len(call.args[2]))
+                    self.assertEqual(
+                        call.kwargs["colors"].numpy().shape, (count, 3)
+                    )

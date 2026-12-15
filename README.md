@@ -87,7 +87,7 @@ uv run --extra examples python examples/newton_example_shim.py robot_anymal_d
 
 ### Trajectory optimization and system identification
 
-Both examples record hydroelastic collision and the implicit solve on
+These examples record hydroelastic collision and the implicit solve on
 one Warp tape and pass the loss and gradient to SciPy’s L-BFGS-B optimizer.
 On CUDA devices with memory pools, they capture the forward and backward
 passes for graph replay.
@@ -96,6 +96,13 @@ passes for graph replay.
   12 ms pushes on an orange striker, each bounded to ±20 N per axis. The
   goal is to move a blue ball 45 mm forward and 10 mm up in 96 ms in zero
   gravity. The viewer shows the predicted path in white and goal in green.
+- [Bouncing ball](examples/trajopt/bounce.py) optimizes the horizontal
+  and vertical launch velocity to hit a floating target after bouncing
+  off the floor and a wall. A compliant sphere with zero Hunt–Crossley
+  dissipation and friction stores energy during compression. The 0.8 ms
+  step limits numerical damping. The optimized shot retains about 85%
+  of its incoming wall-normal speed. Playback shows successive improvements
+  in slow motion, with earlier paths in blue and the target in green.
 - [System identification](examples/trajopt/system_id.py) fits a uniform
   block’s mass and a shared block–ground friction coefficient across four
   throws with different orientations and spins. A known 50 ms force makes
@@ -114,6 +121,7 @@ Run from the repository root.
 
 ```sh
 uv run --extra examples python -m examples.trajopt.trajectory
+uv run --extra examples python -m examples.trajopt.bounce
 uv run --extra examples python -m examples.trajopt.system_id
 ```
 
@@ -121,7 +129,7 @@ Append `--viewer null --num-frames 80 --test` to run headlessly, compare
 each parameter type against central differences with fresh collisions,
 and check the final estimates or target error. Use `--num-frames 960`
 for a full cycle of all four throws. Use `--iterations` to
-change the optimization budget (default 15). See
+change the optimization budget (default 12 for the ball and 15 otherwise). See
 [Differentiating a rollout](#differentiating-a-rollout) for the tape setup.
 
 ## Simulation Example
