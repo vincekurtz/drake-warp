@@ -221,10 +221,15 @@ class Playback:
         target = task.targets.numpy().copy()
         target[:, :, 1] = -1.25 * RADIUS
         self.markers = wp.array(target.reshape(-1, 3), dtype=wp.vec3)
+        # GL uploads one RGB triple per point. Reuse the static display
+        # arrays across frames for both the single goal and the recording.
+        self.marker_colors = wp.full_like(self.markers, wp.vec3(0.2, 0.95, 0.4))
+        self.marker_radii = wp.full(len(self.markers), 0.0015, dtype=float)
         path = task.positions()[:, -target.shape[1] :]
         path[:, :, 1] = -1.25 * RADIUS
         self.starts = wp.array(path[:-1].reshape(-1, 3), dtype=wp.vec3)
         self.ends = wp.array(path[1:].reshape(-1, 3), dtype=wp.vec3)
+        self.line_colors = wp.full_like(self.starts, wp.vec3(1.0, 1.0, 1.0))
 
     def step(self):
         self.frame += 1
@@ -233,10 +238,13 @@ class Playback:
         self.viewer.begin_frame(self.frame / 60.0)
         self.viewer.log_state(self.task.states[(self.frame // 3) % (STEPS + 1)])
         self.viewer.log_lines(
-            "/prediction", self.starts, self.ends, colors=(1.0, 1.0, 1.0)
+            "/prediction", self.starts, self.ends, colors=self.line_colors
         )
         self.viewer.log_points(
-            "/targets", self.markers, radii=0.0015, colors=(0.2, 0.95, 0.4)
+            "/targets",
+            self.markers,
+            radii=self.marker_radii,
+            colors=self.marker_colors,
         )
         self.viewer.end_frame()
 
