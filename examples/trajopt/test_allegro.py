@@ -4,14 +4,47 @@ The full asset and optimization are exercised by allegro.py --test.
 """
 
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 import warp as wp
 
-from .allegro import cube_cost, set_targets
+from .allegro import KNOTS, STEPS, Allegro, Playback, cube_cost, set_targets
 
 
 class TestAllegro(unittest.TestCase):
+    def test_preview_schedule(self):
+        task = Mock(
+            initial=np.zeros(KNOTS), bounds=[(-1, 1)] * KNOTS, grasp=[0.0]
+        )
+        task.success.return_value = False
+
+        def evaluate(x, *, backward=True):
+            # The second update overshoots, so the preview must restore
+            # the best trajectory despite the worse current iterate.
+            value = (x[0] + 0.032) ** 2
+            task.states = [(value, t) for t in range(STEPS + 1)]
+            return (value, np.ones(KNOTS)) if backward else value
+
+        task.evaluate.side_effect = evaluate
+        viewer = Mock()
+        with patch("builtins.print") as progress:
+            playback = Playback(viewer, task, Allegro.previews(task, 3, 2))
+            for _ in range(2 * (STEPS + 1) + 1):
+                playback.step()
+                playback.render()
+        self.assertEqual(
+            [call.args[0].split(",")[0] for call in progress.call_args_list],
+            ["Iteration 0", "Iteration 2", "Iteration 3"],
+        )
+        frames = [c.args[0] for c in viewer.log_state.call_args_list]
+        self.assertEqual(
+            [t for _, t in frames], list(range(STEPS + 1)) * 2 + [0]
+        )
+        self.assertLess(frames[STEPS + 1][0], frames[0][0])
+        self.assertEqual(frames[STEPS + 1], frames[-1])
+        self.assertIsNone(playback.previews)
+
     def test_interpolated_targets(self):
         with wp.ScopedDevice("cpu"):
             knots = wp.array(

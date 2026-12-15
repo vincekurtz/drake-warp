@@ -140,8 +140,11 @@ Each 0.6 s shot takes about 4.8 s to play. Add `--render-fps 30` for
 one-sixteenth speed. Playback speed leaves the physics unchanged.
 
 Allegro downloads Newton’s `wonik_allegro` asset on first use. CUDA is
-recommended. It optimizes once before playback, then loops the best
-trajectory. The wireframe shows the goal. Match the gold corners to see
+recommended. The viewer plays the neutral grasp, then the best trajectory
+every 10 iterations, and loops the final solution. Set `--playback-every N`
+to change the playback and reporting interval or use `--playback-every 0`
+for final playback only. The null viewer skips previews.
+The wireframe shows the goal. Match the gold corners to see
 the rotation. Set `--goal-position X Y Z` in meters and `--goal-rpy R P Y`
 in degrees to change the goal. The default budget is 350 iterations with
 early stopping. Contact transitions can lead to different local minima.

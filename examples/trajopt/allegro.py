@@ -305,7 +305,15 @@ class Allegro(Rollout):
         )
         np.testing.assert_allclose(grad @ direction, fd, rtol=0.02)
 
-    def optimize(self, iterations):
+    def optimize(self, iterations, every=10):
+        """Run to completion when no intermediate frames are needed."""
+        for _ in self.previews(iterations, every, playback=False):
+            pass
+
+    def previews(self, iterations, every, *, playback=True):
+        """Pause with the best rollout in `states` at each progress report."""
+        if every < 0:
+            raise ValueError("--playback-every must be nonnegative")
         if iterations < 1:
             raise ValueError("--iterations must be positive")
         x = self.initial.copy()
@@ -328,10 +336,18 @@ class Allegro(Rollout):
                 # Leave room for roundoff on a fresh forward rollout.
                 if self.success(margin=0.95):
                     break
-            if i % 10 == 0:
+            if i == iterations:
+                break
+            if i % (every or 10) == 0:
                 print(
                     f"Iteration {i}, best loss {best:.5g}. {report}", flush=True
                 )
+                if every and playback:
+                    if loss > best:
+                        # Reuse the captured graph. The current gradient is
+                        # already copied to the host for the next update.
+                        self.evaluate(self.solution)
+                    yield i
             if i - last >= 15:
                 x = self.solution.copy()
                 m.fill(0)
@@ -361,19 +377,32 @@ class Allegro(Rollout):
 
 
 class Playback:
-    def __init__(self, viewer, task):
+    def __init__(self, viewer, task, previews=None):
         self.viewer = viewer
         self.task = task
         viewer.set_model(task.model)
         viewer.set_camera(wp.vec3(0.15, -0.425, 0.765), -35.0, 119.5)
-        self.frame = 0
+        self.frame = -1
+        self.previews = previews
+        self.index = -1
+        self.advance()
+
+    def advance(self):
+        if self.previews is not None and next(self.previews, None) is None:
+            self.previews = None
 
     def step(self):
         self.frame += 1
+        self.index += 1
+        # Hold the last pose only when looping the finished solution.
+        length = STEPS + 1 if self.previews is not None else STEPS + 30
+        if self.index == length:
+            self.advance()
+            self.index = 0
 
     def render(self):
-        self.viewer.begin_frame(self.frame / 60.0)
-        index = min(STEPS, self.frame % (STEPS + 30))
+        self.viewer.begin_frame(max(0, self.frame) / 60.0)
+        index = min(STEPS, max(0, self.index))
         self.viewer.log_state(self.task.states[index])
         self.viewer.end_frame()
 
@@ -410,10 +439,22 @@ if __name__ == "__main__":
         help="World-frame target orientation (degrees).",
     )
     parser.add_argument("--iterations", type=int, default=350)
+    parser.add_argument(
+        "--playback-every",
+        type=int,
+        default=10,
+        metavar="N",
+        help="Report and replay the best trajectory every N iterations "
+        "(default 10). Use 0 for final playback only.",
+    )
     parser.set_defaults(render_fps=60.0)
     viewer, args = newton.examples.init(parser)
     task = Allegro(args.goal_position, args.goal_rpy)
     if args.test:
         task.check_gradient()
-    task.optimize(args.iterations)
-    newton.examples.run(Playback(viewer, task), args)
+    if args.viewer == "null" or args.playback_every == 0:
+        task.optimize(args.iterations, args.playback_every)
+        previews = None
+    else:
+        previews = task.previews(args.iterations, args.playback_every)
+    newton.examples.run(Playback(viewer, task, previews), args)
