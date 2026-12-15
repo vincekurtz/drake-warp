@@ -11,13 +11,12 @@ otherwise change the entire tumble. Playback runs continuously from launch.
 """
 
 import newton
-import newton.examples
 import numpy as np
 import warp as wp
 
 from drake_warp import SolverDrake, SolveStatus
 
-from .impact import Rollout
+from .impact import Rollout, run
 
 HALF = (0.08, 0.05, 0.03)  # block half extents [m]
 H = 0.005  # s
@@ -294,12 +293,9 @@ class TossPlayback:
 
 
 if __name__ == "__main__":
-    parser = newton.examples.create_parser()
-    parser.add_argument("--iterations", type=int, default=15)
-    parser.set_defaults(render_fps=60, num_frames=2 * N * TossPlayback.frames)
-    viewer, args = newton.examples.init(parser)
-    task = Calibration()
-    if args.test:
-        task.check_gradient()
-    task.optimize(args.iterations)
-    newton.examples.run(TossPlayback(viewer, task), args)
+    run(
+        Calibration,
+        TossPlayback,
+        render_fps=60,
+        num_frames=2 * N * TossPlayback.frames,
+    )

@@ -12,9 +12,21 @@ import warp as wp
 from scipy.spatial.transform import Rotation
 
 from drake_warp import SolverDrake
-from examples.trajopt.impact import Rollout
+
+from .impact import Rollout
 
 wp.set_module_options({"enable_backward": False})
+
+CUBE_HALF = 0.025  # m
+POSITION_TOLERANCE = 0.008  # m
+ANGLE_TOLERANCE = np.radians(8)
+KNOTS = 8
+KNOT_STEPS = 10
+HOLD_STEPS = 50
+STEPS = KNOT_STEPS * (1 + KNOTS) + HOLD_STEPS
+
+DEFAULT_POSITION = (-0.036, -0.124, 0.537)  # m
+DEFAULT_RPY = (0.0, -170.0, 0.0)  # degrees
 
 
 @wp.kernel(enable_backward=True)
@@ -57,20 +69,6 @@ def cube_cost(
     angle = 2.0 * wp.atan2(wp.length(vector), wp.abs(rotation[3]))
     angular_sq = angle * angle
     wp.atomic_add(cost, 0, weight * (position_sq + angular_sq))
-
-
-CUBE_HALF = 0.025
-POSITION_TOLERANCE = 0.008
-ANGLE_TOLERANCE = np.radians(8)
-KNOTS = 8
-KNOT_STEPS = 10
-HOLD_STEPS = 50
-
-DEFAULT_POSITION = (-0.036, -0.124, 0.537)
-DEFAULT_RPY = (0.0, -170.0, 0.0)
-
-
-STEPS = KNOT_STEPS * (1 + KNOTS) + HOLD_STEPS
 
 
 class Allegro(Rollout):

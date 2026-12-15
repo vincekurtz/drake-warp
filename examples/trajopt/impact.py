@@ -264,12 +264,20 @@ class Playback:
         self.task.check_result()
 
 
-def run(task_type):
+def run(task_type, playback=Playback, **defaults):
+    """Optimize a task, then replay it in a Newton viewer.
+
+    Args:
+        task_type: A `Rollout` subclass constructed without arguments.
+        playback: The viewer adapter, called as `playback(viewer, task)`.
+        **defaults: Overrides of Newton's example parser defaults.
+    """
     parser = newton.examples.create_parser()
     parser.add_argument("--iterations", type=int, default=15)
+    parser.set_defaults(**defaults)
     viewer, args = newton.examples.init(parser)
     task = task_type()
     if args.test:
         task.check_gradient()
     task.optimize(args.iterations)
-    newton.examples.run(Playback(viewer, task), args)
+    newton.examples.run(playback(viewer, task), args)
