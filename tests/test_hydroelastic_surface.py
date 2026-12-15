@@ -688,6 +688,16 @@ def test_rejections(test, device):
     with test.assertRaises(ValueError):
         HydroelasticPipeline(model)  # negative margin
 
+    # Only -1 means unset; a zero modulus or hint is rejected, not ignored.
+    for attrs in (_hydro(modulus=0.0), _hydro(hint=0.0), _hydro(hint=-0.01)):
+        builder = _builder()
+        b = _add_body(builder, (0.0, 0.0, 0.5))
+        builder.add_shape_sphere(b, radius=0.05, custom_attributes=attrs)
+        builder.add_shape_sphere(b, radius=0.05, custom_attributes=_hydro())
+        model = builder.finalize(device=device)
+        with test.assertRaises(ValueError):
+            HydroelasticPipeline(model)
+
     with test.assertRaises(ValueError):
         HydroelasticConfig(default_dissipation=-1.0)
     with test.assertRaises(ValueError):

@@ -54,8 +54,8 @@ F8 = wp.types.vector(length=MAX_POLYGON_VERTICES, dtype=wp.float32)
 # its opposite vertex) carrying the polygon edge from cut edge i to i + 1.
 # A -1 ends a row. Each row is packed into one int, 3 bits per entry. Edges are
 # offset by one for the -1 terminator, faces are packed as in `Polygon`.
-# A kernel selects it with an unrolled compare chain instead of
-# indexing a constant table, which Warp would copy into local memory.
+# Kernels select a row with an unrolled compare chain rather than by
+# indexing a constant table.
 _MARCHING_TETS_EDGE_TABLE = (
     (-1, -1, -1, -1),  # 0000
     (0, 3, 2, -1),  # 0001
@@ -170,7 +170,7 @@ GRID_CELLS = 4
 class HydroelasticGeometryData:
     """Every compliant geometry of a model, packed into flat arrays.
 
-    Geometry g owns vertices [geom_vert_start[g], + count) and tetrahedra
+    Geometry g owns tetrahedra
     [geom_tet_start[g], geom_tet_start[g] + geom_tet_count[g]); its
     bounding-volume hierarchy occupies [geom_bvh_start[g], + geom_bvh_count[g])
     in depth-first order. Positions and gradients are in the geometry frame
@@ -179,20 +179,14 @@ class HydroelasticGeometryData:
 
     # Compliant geometry index of each shape, or -1.
     shape_geometry: wp.array[int]
-    geom_vert_start: wp.array[int]
     geom_tet_start: wp.array[int]
     geom_tet_count: wp.array[int]
     geom_bvh_start: wp.array[int]
     geom_bvh_count: wp.array[int]
     # Radius about Mo of the sphere enclosing the mesh [m].
     geom_radius: wp.array[wp.float32]
-    # p_MV of each vertex [m] and the pressure p(V) [Pa].
-    vert_p_M: wp.array[wp.vec3]
-    vert_pressure: wp.array[wp.float32]
-    # Global vertex indices of each tetrahedron, in Drake's orientation, and
-    # the same vertices' positions p_MV at index 4 t + i, so a kernel loads a
-    # tetrahedron without indirection.
-    tet_vertices: wp.array[wp.vec4i]
+    # Positions p_MV [m] of each tetrahedron's vertices, in Drake's
+    # orientation, at index 4 t + i.
     tet_p_M: wp.array[wp.vec3]
     # ∇p on each tetrahedron [Pa/m] and the linear function's value at Mo
     # [Pa], so p(x) = tet_grad_p_M·x + tet_p_Mo.
@@ -230,7 +224,6 @@ class HydroelasticPairData:
     tolerance).
     """
 
-    num_pairs: int
     active_capacity: int
     pair_shape_M: wp.array[int]
     pair_shape_N: wp.array[int]
@@ -433,7 +426,10 @@ def _clip_polygon_by_half_space(
     """One pass of Drake's `IntersectTetrahedra` clipping loop.
 
     Keeps the part of `poly` with signed distance outward_M·(x − p_MA) ≤ 0,
-    inserting the crossing point of each edge that leaves or enters.
+    inserting the crossing point of each edge that leaves or enters. A convex
+    polygon gains at most one vertex, but float32 signs on a nearly
+    degenerate polygon can alternate, so the output keeps at most its first
+    `MAX_POLYGON_VERTICES` vertices.
     """
     n = poly.n
     pts = poly.p
@@ -452,12 +448,14 @@ def _clip_polygon_by_half_space(
         di = distances[i]
         dj = distances[j]
         if di <= wp.float32(0.0):
-            out_pts[count] = pts[i]
-            faces |= face << (3 * count)
-            count += 1
+            if count < MAX_POLYGON_VERTICES:
+                out_pts[count] = pts[i]
+                faces |= face << (3 * count)
+                count += 1
             # Leaving the retained region starts an edge on N.
             face = 4 + face_N
-        if (di <= wp.float32(0.0)) != (dj <= wp.float32(0.0)):
+        crosses = (di <= wp.float32(0.0)) != (dj <= wp.float32(0.0))
+        if crosses and count < MAX_POLYGON_VERTICES:
             wa = dj / (dj - di)
             wb = wp.float32(1.0) - wa
             out_pts[count] = wa * pts[i] + wb * pts[j]
@@ -549,10 +547,10 @@ def _emit_contact(
     """Append one face as a Newton contact (Drake's discrete contact pair).
 
     With the face area A_e, centroid pressure p₀ and effective gradient g:
-    f_n0 = A_e p₀, k = A_e g and φ₀ = -p₀/g. Shape 0 is M (body A), shape 1
+    f_e0 = A_e p₀, k_s = A_e g and φ = −p₀/g. Shape 0 is M (body A), shape 1
     is N (body B), and the contact normal n̂_AB_W = -n̂_BA_W points from
     shape 0 into shape 1. The witness points straddle the centroid C along
-    the normal so that (x₁ − x₀)·n̂ = φ₀ and ½(x₀ + x₁) = C, and are stored
+    the normal so that (x₁ − x₀)·n̂ = φ and ½(x₀ + x₁) = C, and are stored
     in their bodies' frames as `newton.Contacts` requires. The surface
     buffer's vertex pressures are p_M at the vertices, ∇p_M·x + p_M(Mo).
     """
@@ -562,9 +560,9 @@ def _emit_contact(
     p_WC = wp.transform_point(X_WM, summary.centroid)
     nhat_BA_W = wp.transform_vector(X_WM, summary.nhat)
     nhat_AB_W = -nhat_BA_W
-    phi0 = -p0 / g
-    x0 = p_WC - wp.float32(0.5) * phi0 * nhat_AB_W
-    x1 = p_WC + wp.float32(0.5) * phi0 * nhat_AB_W
+    phi = -p0 / g
+    x0 = p_WC - wp.float32(0.5) * phi * nhat_AB_W
+    x1 = p_WC + wp.float32(0.5) * phi * nhat_AB_W
     if body_M >= 0:
         x0 = wp.transform_point(wp.transform_inverse(body_q[body_M]), x0)
     if body_N >= 0:
@@ -737,8 +735,7 @@ def _intersect_tets(
     # polygon is the intersection of the plane's cuts through tet_M and
     # tet_N, two convex coplanar polygons. If the plane misses tet_N, or the
     # cuts' bounds are farther apart than the tolerance, clipping could leave
-    # at most a sliver that duplicate removal discards. Most bounds-overlap
-    # candidates end here, before the four clipping passes.
+    # at most a sliver that duplicate removal discards.
     q0 = wp.transform_point(X_MN, _tet_vertex(geom, tet_N, 0))
     q1 = wp.transform_point(X_MN, _tet_vertex(geom, tet_N, 1))
     q2 = wp.transform_point(X_MN, _tet_vertex(geom, tet_N, 2))
@@ -1038,20 +1035,18 @@ def _half_space_contact(
 def hydroelastic_find_candidates(
     geom: HydroelasticGeometryData,
     pairs: HydroelasticPairData,
-    max_tets: int,
     candidates: HydroelasticCandidates,
 ):
     """Find the overlapping tetrahedron pairs of the compliant pairs.
 
     One thread per (active pair slot, tetrahedron index), launched over
-    (`active_capacity`, `max_tets`). The thread owns one tetrahedron of the
-    mesh with more elements, expresses its bounds in the other mesh's frame,
-    and appends every pair whose boxes overlap and that no face plane
-    separates to `candidates` in Drake's M/N order. A mesh of more than
-    `GRID_TETS` elements is searched through its BVH without a stack; a
-    smaller one through its cell grid, one mask test per element. The
-    polygon work is then spread over `hydroelastic_candidate_polygons`. The
-    kernel holds no polygon code, so it runs at high occupancy.
+    (`active_capacity`, the largest tetrahedron count). The thread owns one
+    tetrahedron of the mesh with more elements, expresses its bounds in the
+    other mesh's frame, and appends every pair whose boxes overlap and that
+    no face plane separates to `candidates` in Drake's M/N order. A mesh of
+    more than `GRID_TETS` elements is searched through its BVH without a
+    stack; a smaller one through its cell grid, one mask test per element.
+    The polygon work is then spread over `hydroelastic_candidate_polygons`.
     """
     slot, i = wp.tid()
     active = wp.min(pairs.active_count[0], pairs.active_capacity)
@@ -1110,8 +1105,7 @@ def hydroelastic_find_candidates(
         return
     node = geom.geom_bvh_start[gO]
     end = node + geom.geom_bvh_count[gO]
-    # One atomic per candidate: the counter is not contended enough to
-    # matter, and a second walk to batch the appends costs more.
+    # Each candidate is appended with its own atomic.
     while node < end:
         if _aabb_overlap(lo, hi, geom.bvh_lo[node], geom.bvh_hi[node]):
             tet_O = geom.bvh_tet[node]
@@ -1128,15 +1122,14 @@ def hydroelastic_find_candidates(
 def hydroelastic_half_space_contacts(
     geom: HydroelasticGeometryData,
     pairs: HydroelasticPairData,
-    max_tets: int,
     body_q: wp.array[wp.transform],
     out: HydroelasticContactOutput,
 ):
     """Emit the contacts of every compliant/half-space pair.
 
     One thread per (active pair slot, tetrahedron of M), launched over
-    (`active_capacity`, `max_tets`); threads of compliant pairs exit. Each
-    thread slices its tetrahedron with the boundary plane
+    (`active_capacity`, the largest tetrahedron count); threads of compliant
+    pairs exit. Each thread slices its tetrahedron with the boundary plane
     (`_half_space_contact`), one polygon at most.
     """
     slot, i = wp.tid()

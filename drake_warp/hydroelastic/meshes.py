@@ -805,10 +805,14 @@ def make_capsule_volume_mesh(
     The capsule's axis is z; `length` is the cylindrical part. Vertices 0
     and 1 are the medial endpoints (0, 0, ±length/2), vertices 2 and 3 the
     poles, and the rest lie on the surface. The rim has
-    n = clamp(⌈2πr/h⌉, 3, 706) vertices for h = `resolution_hint`.
+    n = ⌊clamp(2πr/h, 3, 706)⌋ vertices for h = `resolution_hint`, as in
+    Drake's implementation (its header documents ⌈2πr/h⌉).
     """
     if radius <= 0.0 or length < 0.0 or resolution_hint <= 0.0:
-        raise ValueError("capsule radius and resolution_hint must be positive.")
+        raise ValueError(
+            "capsule radius and resolution_hint must be positive and length "
+            "nonnegative."
+        )
     medial_top_z = length / 2.0
     medial_bottom_z = -medial_top_z
     top_z = medial_top_z + radius

@@ -2,15 +2,15 @@
 
 Work in M. Let u(x) = u_C + ω × (x − C) be an infinitesimal rigid motion
 of N relative to M. Differentiating p_M(x) = p_N(x) gives the normal
-speed of the contact plane n̂·δx = a·u(x), with n̂ = n̂_BA_M and
-a = −∇p_N / ‖∇p_M − ∇p_N‖. For a rigid half-space a = n̂.
+speed of the contact plane n̂_BA·δx = a·u(x), with n̂_BA = n̂_BA_M and
+a = −∇p_N / ‖∇p_M − ∇p_N‖. For a rigid half-space a = n̂_BA.
 
 Instead of differentiating every intermediate vertex of the clipping
 algorithm, integrate the boundary motion of the final polygon. For outward
-in-plane edge speed s and arc length λ, the surface transport theorem gives
+in-plane edge speed s and arc length σ, the surface transport theorem gives
 
-    δA_e = ∮ s dλ
-    δC   = n̂ (a·u_C) + ∮ (x − C) s dλ / A_e.
+    δA_e = ∮ s dσ
+    δC   = n̂_BA (a·u_C) + ∮ (x − C) s dσ / A_e.
 
 This uses only the final polygon and its supporting faces. Each integrand
 is at most quadratic along an edge. Bars are loss gradients. We accumulate
@@ -128,8 +128,9 @@ def contact_adjoint(
     """One thread per emitted face adds its VJP to body and shape poses.
 
     Replay the recorded tetrahedron pair without collision detection.
-    In frame M the two witnesses are C ∓ d n̂ with d = p₀/(2g). Only the
-    second witness changes its reference frame under relative motion.
+    In frame M the two witnesses are C ∓ e n̂_BA with e = p₀/(2g) = −φ/2.
+    Only the second witness changes its reference frame under relative
+    motion.
     """
     i = wp.tid()
     if i >= contacts.rigid_contact_count[0]:
@@ -216,12 +217,12 @@ def contact_adjoint(
     x0_bar = wp.quat_rotate_inv(R_AM, seed0)
     x1_bar = wp.quat_rotate_inv(R_BM, seed1)
     world_normal_bar_M = -wp.quat_rotate_inv(R_WM, seed_n)
-    d = 0.5 * p0 / g
-    d_bar = wp.dot(n, x1_bar - x0_bar)
-    c_bar = x0_bar + x1_bar + (0.5 * d_bar / g) * grad_M
-    n_bar = world_normal_bar_M + d * (x1_bar - x0_bar)
+    e = 0.5 * p0 / g
+    e_bar = wp.dot(n, x1_bar - x0_bar)
+    c_bar = x0_bar + x1_bar + (0.5 * e_bar / g) * grad_M
+    n_bar = world_normal_bar_M + e * (x1_bar - x0_bar)
     area_bar = g * seed_k
-    g_bar = summary.area * seed_k - (d / g) * d_bar
+    g_bar = summary.area * seed_k - (e / g) * e_bar
 
     # Differentiate g⁻¹ = g_M⁻¹ + g_N⁻¹ and the equilibrium normal.
     n_bar += ((g / gM) * (g / gM) * g_bar) * grad_M
@@ -240,7 +241,7 @@ def contact_adjoint(
         geom, tet_M, tet_N, X_MN, poly, summary, a, area_bar, c_bar
     )
     force += wp.dot(n, c_bar) * a - x1_bar
-    torque += normal_torque - d * wp.cross(n, x1_bar)
+    torque += normal_torque - e * wp.cross(n, x1_bar)
     torque_A = wp.cross(n, world_normal_bar_M) - torque
     if body_q_bar:
         p_WC = wp.transform_point(X_WM, c)
@@ -261,7 +262,7 @@ def contact_adjoint(
             R_AM,
             wp.transform_point(X_AM, c),
             -force + x0_bar,
-            torque_A - d * wp.cross(n, x0_bar),
+            torque_A - e * wp.cross(n, x0_bar),
         )
         _accumulate_pose(
             shape_transform_bar,
@@ -270,5 +271,5 @@ def contact_adjoint(
             R_BM,
             wp.transform_point(X_BM, c),
             force + x1_bar,
-            torque + d * wp.cross(n, x1_bar),
+            torque + e * wp.cross(n, x1_bar),
         )

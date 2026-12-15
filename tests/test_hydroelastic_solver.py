@@ -68,8 +68,8 @@ def _rollout(model, pipeline, solver, device, steps: int):
         state_0, state_1 = state_1, state_0
         heights.append(state_0.body_q.numpy()[:, 2].copy())
     wp.synchronize_device(device)
-    assert np.isfinite(state_0.joint_q.numpy()).all()
-    assert np.isfinite(state_0.joint_qd.numpy()).all()
+    np.testing.assert_array_equal(np.isfinite(state_0.joint_q.numpy()), True)
+    np.testing.assert_array_equal(np.isfinite(state_0.joint_qd.numpy()), True)
     return state_0, contacts, np.asarray(heights)
 
 

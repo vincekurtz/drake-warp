@@ -251,7 +251,7 @@ class TestCapsuleMesh(unittest.TestCase):
             np.testing.assert_allclose(
                 np.linalg.norm(mesh.vertices[4:] - axis, axis=1), r, rtol=1e-12
             )
-        # Coarsest and finest meshes clamp n to 3 and 706.
+        # The coarsest mesh clamps n to 3.
         self.assertEqual(
             make_capsule_volume_mesh(r, length, 10.0).num_elements, 15
         )
@@ -298,8 +298,8 @@ class TestLinearFieldAndBvh(unittest.TestCase):
         lo, hi = mesh.element_bounds()
         bvh = build_bvh(lo, hi)
         self.assertEqual(bvh.num_nodes, 2 * mesh.num_elements - 1)
-        # Walking with every box "hit" visits all leaves in order; walking
-        # with every box "missed" from the root ends immediately.
+        # Every element is exactly one leaf, and the root's skip link ends
+        # the walk.
         leaves = [t for t in bvh.tet if t >= 0]
         self.assertEqual(sorted(leaves), list(range(mesh.num_elements)))
         self.assertEqual(int(bvh.skip[0]), bvh.num_nodes)
@@ -337,8 +337,9 @@ class TestCellGrid(unittest.TestCase):
         """Sampled points inside each element land in cells of its mask,
         and no element registers in a cell its bounds miss."""
         rng = np.random.default_rng(0)
+        slab = make_box_volume_mesh((0.3, 0.3, 0.05))
         for mesh in (
-            make_box_volume_mesh((0.3, 0.3, 0.05)),
+            slab,
             make_box_volume_mesh((0.1, 0.1, 0.1)),
             make_capsule_volume_mesh(0.03, 0.1, 0.05),
         ):
@@ -362,13 +363,13 @@ class TestCellGrid(unittest.TestCase):
                 for b in range(GRID_CELLS**3):
                     if not (int(masks[e]) >> b) & 1:
                         continue
-                    ix, iy, iz = b // 16, (b // 4) % 4, b % 4
+                    ix, iy, iz = np.unravel_index(b, (GRID_CELLS,) * 3)
                     c_lo = lo + cell * np.array([ix, iy, iz])
                     c_hi = c_lo + cell
                     self.assertTrue(np.all(c_lo <= e_hi + 1e-4))
                     self.assertTrue(np.all(c_hi >= e_lo - 1e-4))
             # The slab's elements are far from filling every cell.
-            if mesh.num_elements == 44:
+            if mesh is slab:
                 counts = [bin(int(m)).count("1") for m in masks]
                 self.assertLess(np.mean(counts), 0.5 * GRID_CELLS**3)
 

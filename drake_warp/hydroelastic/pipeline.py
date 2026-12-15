@@ -11,11 +11,12 @@ to the host, so `collide` can be captured in a graph.
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass
 
 import numpy as np
 import warp as wp
-from newton import Contacts, ShapeFlags
+from newton import Contacts, Model, ShapeFlags
 
 from drake_warp._newton_internal import test_group_pair
 from drake_warp._warp_internal import active_tape, use_tape
@@ -64,8 +65,10 @@ class HydroelasticConfig:
     default_dissipation: float = 10.0
     """Hunt–Crossley dissipation d [s/m] of a shape without a
     `drake:contact_dissipation` attribute. Pairs combine it as Drake does,
-    weighted by the other shape's modulus. Keep it equal to
-    `DrakeParams.contact_dissipation`."""
+    weighted by the other shape's modulus. The solver's
+    `DrakeParams.contact_dissipation` does not apply to hydroelastic
+    contacts, so set both to the same value for consistent point and
+    hydroelastic contact."""
 
     max_contacts_per_world: int | None = None
     """Contact capacity of the buffers `contacts()` allocates, per world
@@ -167,7 +170,10 @@ class HydroelasticPipeline:
     candidate; eligibility follows Newton's `COLLIDE_SHAPES` flag, collision
     groups, and filter pairs, and excludes shapes on the same body and shapes
     in different worlds. Friction comes from the shapes' `shape_material_mu`
-    through the solver; dissipation from `drake:contact_dissipation`.
+    through the solver. Each pair's dissipation is mixed from
+    `drake:contact_dissipation` and the moduli once, at construction, so
+    later edits to that attribute need a new pipeline, and hydroelastic
+    contacts pass it no gradient.
 
     Example:
 
@@ -187,12 +193,13 @@ class HydroelasticPipeline:
         config: Pipeline settings; `None` uses `HydroelasticConfig()`.
 
     Raises:
+        TypeError: `config` is not a `HydroelasticConfig`.
         ValueError: No shape is hydroelastic, or an attribute is invalid.
         NotImplementedError: A hydroelastic shape is not a BOX, SPHERE, or
             CAPSULE, or a PLANE was given a modulus.
     """
 
-    def __init__(self, model, config: HydroelasticConfig | None = None):
+    def __init__(self, model: Model, config: HydroelasticConfig | None = None):
         if config is None:
             config = HydroelasticConfig()
         if not isinstance(config, HydroelasticConfig):
@@ -242,7 +249,6 @@ class HydroelasticPipeline:
 
         dev = self.device
         pair_data = HydroelasticPairData()
-        pair_data.num_pairs = self.num_pairs
         pair_data.active_capacity = int(self.active_capacity)
         n = max(self.num_pairs, 1)
         pair_data.pair_shape_M = wp.array(
@@ -281,8 +287,8 @@ class HydroelasticPipeline:
             self.candidate_capacity, dtype=wp.vec3i, device=dev
         )
         self.candidates = candidates
-        # The polygon kernel strides over the live candidates; a launch of a
-        # few thousand blocks saturates a GPU without idling on empty slots.
+        # The polygon kernel strides over the live candidates with at most
+        # 256·1024 threads.
         self._polygon_threads = min(self.candidate_capacity, 256 * 1024)
 
         self._allocate_surface(max(self.contact_capacity, 1))
@@ -369,35 +375,41 @@ class HydroelasticPipeline:
             for s in range(count)
             if collide[s] and (compliant[s] or planes[s])
         ]
+        # Shapes pair only within one world or with a global shape (world
+        # -1), so enumerate each world's shapes with the global ones.
+        by_world: dict[int, list[int]] = {}
+        for s in relevant:
+            by_world.setdefault(int(shape_world[s]), []).append(s)
+        global_shapes = by_world.pop(-1, [])
+        unordered = set(itertools.combinations(global_shapes, 2))
+        for shapes in by_world.values():
+            unordered.update(itertools.combinations(shapes, 2))
+            unordered.update(
+                (min(a, b), max(a, b))
+                for a, b in itertools.product(global_shapes, shapes)
+            )
         pairs: list[tuple[int, int]] = []
         kinds: list[int] = []
-        for a_index, a in enumerate(relevant):
-            for b in relevant[a_index + 1 :]:
-                if not (compliant[a] or compliant[b]):
-                    continue  # Two half-spaces.
-                if shape_body[a] == shape_body[b]:
-                    continue  # Same body, or two world shapes.
-                if (
-                    shape_world[a] >= 0
-                    and shape_world[b] >= 0
-                    and shape_world[a] != shape_world[b]
-                ):
-                    continue
-                if (a, b) in filtered:
-                    continue
-                if groups is not None and not _groups_can_collide(
-                    int(groups[a]), int(groups[b])
-                ):
-                    continue
-                if compliant[a] and compliant[b]:
-                    pairs.append((a, b))
-                    kinds.append(PAIR_KIND_COMPLIANT)
-                elif compliant[a]:
-                    pairs.append((a, b))
-                    kinds.append(PAIR_KIND_HALF_SPACE)
-                else:
-                    pairs.append((b, a))
-                    kinds.append(PAIR_KIND_HALF_SPACE)
+        for a, b in sorted(unordered):
+            if not (compliant[a] or compliant[b]):
+                continue  # Two half-spaces.
+            if shape_body[a] == shape_body[b]:
+                continue  # Same body, or two world shapes.
+            if (a, b) in filtered:
+                continue
+            if groups is not None and not _groups_can_collide(
+                int(groups[a]), int(groups[b])
+            ):
+                continue
+            if compliant[a] and compliant[b]:
+                pairs.append((a, b))
+                kinds.append(PAIR_KIND_COMPLIANT)
+            elif compliant[a]:
+                pairs.append((a, b))
+                kinds.append(PAIR_KIND_HALF_SPACE)
+            else:
+                pairs.append((b, a))
+                kinds.append(PAIR_KIND_HALF_SPACE)
         return (
             np.asarray(pairs, dtype=np.int64).reshape(-1, 2),
             np.asarray(kinds, dtype=np.int64),
@@ -476,7 +488,10 @@ class HydroelasticPipeline:
         """Allocate a `newton.Contacts` buffer sized for this pipeline.
 
         The buffer has per-contact stiffness and a `rigid_contact_dissipation`
-        array [s/m], which the solver reads for hydroelastic contacts.
+        array [s/m], which the solver reads for hydroelastic contacts. With
+        `output_contact_surface`, a buffer larger than any before it
+        reallocates the surface output, so capture graphs after allocating
+        every buffer.
 
         Args:
             rigid_contact_max: Capacity [-]; `None` uses this pipeline's
@@ -634,6 +649,10 @@ class HydroelasticPipeline:
             contacts: A buffer from `contacts()`, or any `newton.Contacts`
                 with per-contact stiffness.
             append: Keep the contacts already in the buffer.
+
+        Raises:
+            ValueError: `contacts` lacks per-contact stiffness,
+                or exceeds the contact surface buffers.
         """
         tape = active_tape()
         # Taped buffers belong to individual steps. Let them expire with
@@ -710,7 +729,6 @@ class HydroelasticPipeline:
                     inputs=[
                         self.geometry,
                         self.pair_data,
-                        int(self.max_tets),
                         state.body_q,
                         out,
                     ],
@@ -723,7 +741,6 @@ class HydroelasticPipeline:
                     inputs=[
                         self.geometry,
                         self.pair_data,
-                        int(self.max_tets),
                         self.candidates,
                     ],
                     device=self.device,

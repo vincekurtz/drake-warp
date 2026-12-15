@@ -37,7 +37,6 @@ from drake_warp.hydroelastic.meshes import (
     LinearField,
     TessellationStrategy,
     VolumeMesh,
-    linear_field,
     make_box_pressure_field,
     make_box_volume_mesh,
     make_capsule_pressure_field,
@@ -46,23 +45,16 @@ from drake_warp.hydroelastic.meshes import (
     make_sphere_volume_mesh,
 )
 
-# Primitive types with a compliant hydroelastic representation.
-COMPLIANT_GEO_TYPES = (
-    int(GeoType.BOX),
-    int(GeoType.SPHERE),
-    int(GeoType.CAPSULE),
-)
-
 
 @dataclass(frozen=True)
 class HydroelasticShapeProperties:
     """The `drake:hydroelastic_*` attributes of one shape.
 
     Attributes:
-        modulus: Hydroelastic modulus E [Pa]; non-positive means the shape
-            is not hydroelastic.
-        resolution_hint: Mesh edge-length hint [m]; non-positive selects the
-            default, the primitive's radius.
+        modulus: Hydroelastic modulus E [Pa], or -1 if the shape is not
+            hydroelastic.
+        resolution_hint: Mesh edge-length hint [m], or -1 for the default,
+            the primitive's radius.
         margin: Hydroelastic margin δ [m].
         tessellation_strategy: `TessellationStrategy` for spheres.
     """
@@ -316,7 +308,9 @@ def make_compliant_geometry(
     )
 
 
-def _resolution_hint(properties: HydroelasticShapeProperties, radius: float):
+def _resolution_hint(
+    properties: HydroelasticShapeProperties, radius: float
+) -> float:
     hint = float(properties.resolution_hint)
     return hint if hint > 0.0 else float(radius)
 
@@ -330,6 +324,10 @@ def read_shape_properties(model) -> list[HydroelasticShapeProperties]:
     Returns:
         One `HydroelasticShapeProperties` per shape. Without the attributes
         registered, every shape is non-hydroelastic.
+
+    Raises:
+        ValueError: An attribute is not finite, a modulus or resolution hint
+            is neither positive nor -1, or an array has the wrong length.
     """
     count = int(model.shape_count)
     namespace = getattr(model, "drake", None)
@@ -349,10 +347,18 @@ def read_shape_properties(model) -> list[HydroelasticShapeProperties]:
     strategy = read("hydroelastic_tessellation_strategy", 0.0)
     out = []
     for s in range(count):
-        if not np.isfinite(modulus[s]) or not np.isfinite(margin[s]):
+        if not np.all(np.isfinite([modulus[s], hint[s], margin[s]])):
             raise ValueError(
                 f"Shape {s}: hydroelastic attributes must be finite."
             )
+        for name, value in (
+            ("hydroelastic_modulus", modulus[s]),
+            ("hydroelastic_resolution_hint", hint[s]),
+        ):
+            if value <= 0.0 and value != -1.0:
+                raise ValueError(
+                    f"Shape {s}: drake:{name} must be positive or -1 (unset)."
+                )
         out.append(
             HydroelasticShapeProperties(
                 modulus=float(modulus[s]),
@@ -429,33 +435,31 @@ def pack_geometries(
     Returns:
         The populated `HydroelasticGeometryData`.
     """
-    vert_start, tet_start, tet_count, bvh_start, bvh_count = [], [], [], [], []
+    tet_start, tet_count, bvh_start, bvh_count = [], [], [], []
     radius = []
     grid_lo, grid_cell, cell_masks = [], [], []
-    verts, pressure, tets, grad, p_Mo, inward = [], [], [], [], [], []
+    grad, p_Mo, inward = [], [], []
     tet_p = []
     planes = []
     bvh_lo, bvh_hi, bvh_skip, bvh_tet = [], [], [], []
-    v_offset = t_offset = b_offset = 0
+    t_offset = b_offset = 0
     for g in geometries:
         mesh, field, bvh = g.mesh, g.field, g.bvh
-        vert_start.append(v_offset)
+        bounding_radius = g.bounding_radius
+        element_vertices = mesh.element_vertices()
         tet_start.append(t_offset)
         tet_count.append(mesh.num_elements)
         bvh_start.append(b_offset)
         bvh_count.append(bvh.num_nodes)
-        radius.append(g.bounding_radius)
-        verts.append(mesh.vertices)
-        pressure.append(field.values)
-        tets.append(mesh.tets + v_offset)
-        tet_p.append(mesh.element_vertices().reshape(-1, 3))
+        radius.append(bounding_radius)
+        tet_p.append(element_vertices.reshape(-1, 3))
         grad.append(field.gradients)
         p_Mo.append(field.values_at_Mo)
         normals = mesh.inward_normals()
         inward.append(normals.reshape(-1, 3))
         # Face f is opposite vertex f; vertex (f + 1) % 4 lies on it.
         p_face = np.stack(
-            [mesh.element_vertices()[:, (f + 1) % 4] for f in range(4)], axis=1
+            [element_vertices[:, (f + 1) % 4] for f in range(4)], axis=1
         )
         offsets = np.einsum("tfi,tfi->tf", normals, p_face)
         planes.append(
@@ -463,7 +467,7 @@ def pack_geometries(
         )
         # Pad the float32 bounds so a query box touching a node is never
         # rejected by rounding; the polygon computation is exact regardless.
-        pad = 1.0e-6 * max(g.bounding_radius, 1.0e-12)
+        pad = 1.0e-6 * max(bounding_radius, 1.0e-12)
         bvh_lo.append(bvh.lo - pad)
         bvh_hi.append(bvh.hi + pad)
         bvh_skip.append(bvh.skip + b_offset)
@@ -476,7 +480,6 @@ def pack_geometries(
         grid_lo.append(g_lo)
         grid_cell.append(g_cell)
         cell_masks.append(masks)
-        v_offset += mesh.num_vertices
         t_offset += mesh.num_elements
         b_offset += bvh.num_nodes
 
@@ -492,22 +495,12 @@ def pack_geometries(
 
     data = HydroelasticGeometryData()
     data.shape_geometry = ints(shape_geometry)
-    data.geom_vert_start = ints(vert_start)
     data.geom_tet_start = ints(tet_start)
     data.geom_tet_count = ints(tet_count)
     data.geom_bvh_start = ints(bvh_start)
     data.geom_bvh_count = ints(bvh_count)
     data.geom_radius = wp.array(
         np.asarray(radius, dtype=np.float32), dtype=wp.float32, device=device
-    )
-    data.vert_p_M = wp.array(
-        cat(verts, (0, 3), np.float32), dtype=wp.vec3, device=device
-    )
-    data.vert_pressure = wp.array(
-        cat(pressure, (0,), np.float32), dtype=wp.float32, device=device
-    )
-    data.tet_vertices = wp.array(
-        cat(tets, (0, 4), np.int32), dtype=wp.vec4i, device=device
     )
     data.tet_p_M = wp.array(
         cat(tet_p, (0, 3), np.float32), dtype=wp.vec3, device=device
@@ -549,14 +542,12 @@ def pack_geometries(
 
 
 __all__ = [
-    "COMPLIANT_GEO_TYPES",
     "Bvh",
     "CompliantGeometry",
     "HydroelasticShapeProperties",
     "build_bvh",
     "build_cell_grid",
     "build_compliant_geometries",
-    "linear_field",
     "make_compliant_geometry",
     "pack_geometries",
     "read_shape_properties",
