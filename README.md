@@ -96,12 +96,14 @@ and backward passes for graph replay.
   goal is to move a blue ball 45 mm forward and 10 mm up in 96 ms in zero
   gravity. The viewer shows the predicted path in white and goal in green.
 - [Bouncing ball](examples/trajopt/bounce.py) runs Newton’s `diffsim_ball`
-  scene, renderer, gradient descent and loss plot. DrakeWarp simulates
-  the particle as a compliant sphere with 12 rad/s of initial spin about Y.
-  Dark dots track its orientation. The adapter assumes one floor bounce
-  followed by a hit on the front face of the wall. It differentiates the
-  ballistic flights between impacts and resolves each frictionless impact
-  with 48 hydroelastic steps of 0.4 ms.
+  scene, renderer and loss plot. Gradient descent adjusts all three
+  components of launch velocity and all three components of initial spin
+  to minimize squared distance to the target. The initial guesses are
+  (0, 7.5, −5) m/s and (0, 12, 0) rad/s. Dark dots track the sphere’s
+  orientation. Both the floor and wall contacts use μ = 0.1. The adapter
+  assumes one floor bounce followed by a hit on the front face of the wall.
+  It differentiates the ballistic flights between impacts and resolves
+  each impact with 64 hydroelastic steps of 0.4 ms.
 - [System identification](examples/trajopt/system_id.py) fits a uniform
   block’s mass and a shared block–ground friction coefficient across four
   throws with different orientations and spins. A known 50 ms force makes

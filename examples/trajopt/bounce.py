@@ -1,5 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+# Modified for DrakeWarp.
+
 """Run Newton's diffsim_ball with DrakeWarp hydroelastic impacts."""
 
+import logging
 import time
 
 import newton
@@ -16,8 +21,10 @@ wp.set_module_options({"enable_backward": False})
 
 WALL = 1.75  # near face of Newton’s box [m]
 H = 0.0004  # s
-STEPS = 48
-SPIN = 12.0  # rad/s about Y
+STEPS = 64
+SPIN = 12.0  # initial guess [rad/s] about Y
+
+logger = logging.getLogger(__name__)
 
 
 def _impact_model(radius, mass, *, wall):
@@ -28,13 +35,13 @@ def _impact_model(radius, mass, *, wall):
         mass=mass,
         inertia=wp.mat33(np.eye(3) * (0.4 * mass * radius**2)),
     )
-    cfg = b.ShapeConfig(mu=0.0, density=0.0)
+    cfg = b.ShapeConfig(mu=0.1, density=0.0)
     b.add_shape_sphere(
         body,
         radius=radius,
         cfg=cfg,
         custom_attributes={
-            "drake:hydroelastic_modulus": 2.0e6,
+            "drake:hydroelastic_modulus": 1.0e6,
             "drake:hydroelastic_resolution_hint": radius,
             "drake:contact_dissipation": 0.0,
         },
@@ -78,6 +85,7 @@ def set_initial(
 def launch(
     p: wp.array[wp.vec3],
     v: wp.array[wp.vec3],
+    initial_spin: wp.array[wp.vec3],
     g: float,
     radius: float,
     q: wp.array[float],
@@ -88,7 +96,7 @@ def launch(
     vz = v[0][2]
     t = (-vz - wp.sqrt(vz * vz - 2.0 * g * (p[0][2] - radius))) / g
     time[0] = t
-    omega = wp.vec3(0.0, SPIN, 0.0)
+    omega = initial_spin[0]
     set_initial(
         fly(p[0], v[0], g, t),
         v[0] + wp.vec3(0.0, 0.0, g * t),
@@ -221,6 +229,11 @@ class Example(ball.Example):
         self.wall = Rollout(
             _impact_model(self.radius, mass, wall=True), STEPS, H
         )
+        # Start faster toward the wall to compensate for floor friction.
+        self.states[0].particle_qd.fill_(wp.vec3(0.0, 7.5, -5.0))
+        self.initial_spin = wp.array(
+            [[0.0, SPIN, 0.0]], dtype=wp.vec3, requires_grad=True
+        )
         self.first = wp.zeros(1, requires_grad=True)
         self.second = wp.zeros(1, requires_grad=True)
         self.viewer = MarkedBall(self.viewer, self.radius)
@@ -238,6 +251,7 @@ class Example(ball.Example):
             [
                 x.particle_q,
                 x.particle_qd,
+                self.initial_spin,
                 self.g,
                 self.radius,
                 a.joint_q,
@@ -282,6 +296,65 @@ class Example(ball.Example):
         wp.launch(ball.loss_kernel, 1, [y, self.target, self.loss])
         return self.loss
 
+    def step(self):
+        """Update the launch velocity and spin from one recorded shot."""
+        if self.graph:
+            wp.capture_launch(self.graph)
+        else:
+            self.forward_backward()
+
+        velocity = self.states[0].particle_qd
+        omega = self.initial_spin
+        loss = float(self.loss.numpy()[0])
+        if self.verbose:
+            logger.info(
+                "Train iter: %s Loss: %g  v [m/s] %s  ω [rad/s] %s",
+                self.train_iter,
+                loss,
+                velocity.numpy()[0],
+                omega.numpy()[0],
+            )
+        # Scale angular velocity by the surface speed Rω. Use a smaller
+        # step in that variable since spin also changes the impact pose.
+        spin_rate = 0.1 * self.train_rate / self.radius**2
+        for x, rate in ((velocity, self.train_rate), (omega, spin_rate)):
+            wp.launch(ball.step_kernel, 1, [x, x.grad, rate])
+        self.tape.zero()
+        self.train_iter += 1
+        self.loss_history.append(loss)
+
+    def check_grad(self):
+        """Compare all six launch derivatives with central differences.
+
+        Returns:
+            Numeric and analytic loss gradients in [v, ω] order.
+        """
+        params = (self.states[0].particle_qd, self.initial_spin)
+        numeric = np.empty((2, 3))
+        for row, (x, eps) in enumerate(
+            zip(params, (0.001, 0.003), strict=True)
+        ):
+            start = x.numpy().copy()
+            try:
+                for axis, delta in enumerate(eps * np.eye(3, dtype=np.float32)):
+                    x.assign(start + delta)
+                    plus = float(self.forward().numpy()[0])
+                    x.assign(start - delta)
+                    minus = float(self.forward().numpy()[0])
+                    numeric[row, axis] = (plus - minus) / (2 * eps)
+            finally:
+                x.assign(start)
+
+        with wp.Tape() as tape:
+            loss = self.forward()
+        tape.backward(loss)
+        analytic = np.concatenate([x.grad.numpy()[0] for x in params])
+        tape.zero()
+        logger.info(
+            "Numeric gradient %s, analytic %s", numeric.ravel(), analytic
+        )
+        return numeric.ravel(), analytic
+
     def render(self):
         # Newton displays the first shot, every 16th and paused steps.
         paused = self.viewer.is_paused()
@@ -298,7 +371,8 @@ class Example(ball.Example):
         # The optimizer already changed particle_qd for the next shot.
         # Reconstruct this launch from the velocity at first touch.
         gravity = np.array([0.0, 0.0, self.g])
-        v0 = self.floor.states[0].body_qd.numpy()[0, :3] - first * gravity
+        incoming = self.floor.states[0].body_qd.numpy()[0]
+        v0 = incoming[:3] - first * gravity
         p0 = self.states[0].particle_q.numpy()[0]
         # Several frames can share the same post-impact device state.
         previous = None
@@ -307,7 +381,7 @@ class Example(ball.Example):
             t = i * self.frame_dt
             if t < first:
                 p = p0 + t * v0 + 0.5 * t * t * gravity
-                rotation = Rotation.from_rotvec([0, SPIN * t, 0])
+                rotation = Rotation.from_rotvec(incoming[3:] * t)
             else:
                 wall = t >= second
                 impact = self.wall if wall else self.floor

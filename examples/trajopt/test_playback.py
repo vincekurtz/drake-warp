@@ -79,7 +79,14 @@ class TestPlayback(unittest.TestCase):
             viewer = Mock()
             viewer.is_paused.return_value = False
             example = Example(viewer, SimpleNamespace(verbose=False))
-            example.forward()
+            velocity = example.states[0].particle_qd
+            v0 = velocity.numpy().copy()
+            spin0 = example.initial_spin.numpy().copy()
+            example.step()
+            self.assertTrue(np.all(velocity.numpy() != v0))
+            self.assertTrue(np.all(example.initial_spin.numpy() != spin0))
+            # Replay the shot that generated the gradient, even after
+            # the optimizer has changed both launch parameters.
             example.render()
             frames = example.sim_steps + 1
             self.assertEqual(viewer.log_shapes.call_count, frames)
@@ -109,6 +116,21 @@ class TestPlayback(unittest.TestCase):
                 example.floor.states[-1].body_qd.numpy()[0, 2], 0
             )
             self.assertLess(example.wall.states[-1].body_qd.numpy()[0, 1], 0)
+            for impact in (example.floor, example.wall):
+                np.testing.assert_allclose(
+                    impact.model.shape_material_mu.numpy(), 0.1
+                )
+                self.assertEqual(
+                    int(impact.contacts[-1].rigid_contact_count.numpy()[0]), 0
+                )
+            example.forward()
+            np.testing.assert_allclose(
+                example.floor.states[0].body_qd.numpy()[:, 3:],
+                example.initial_spin.numpy(),
+            )
+            self.assertLess(
+                float(example.loss.numpy()[0]), example.loss_history[0]
+            )
 
     def test_ball_slow_motion(self):
         with wp.ScopedDevice("cpu"):
