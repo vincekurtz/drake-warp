@@ -1,5 +1,7 @@
 """Run Newton's diffsim_ball with DrakeWarp hydroelastic impacts."""
 
+import time
+
 import newton
 import newton.examples
 import numpy as np
@@ -8,8 +10,7 @@ from newton.examples.diffsim import example_diffsim_ball as ball
 from scipy.spatial.transform import Rotation
 
 from drake_warp import SolverDrake
-
-from .impact import Rollout
+from examples.trajopt.impact import Rollout
 
 wp.set_module_options({"enable_backward": False})
 
@@ -158,9 +159,21 @@ class MarkedBall:
         self.colors = wp.full(n, wp.vec3(0.025, 0.035, 0.06), dtype=wp.vec3)
         self.radii = wp.full(n, 0.1 * radius, dtype=float)
         self.dots = {}
+        self.frame_period = 0.0
+        self.last_frame = 0.0
 
     def __getattr__(self, name):
         return getattr(self.viewer, name)
+
+    def begin_frame(self, sim_time):
+        # Newton renders a whole shot inside one call to render(), so
+        # the outer loop's FPS limit alone cannot pace individual frames.
+        if self.frame_period:
+            delay = self.last_frame + self.frame_period - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+            self.last_frame = time.perf_counter()
+        self.viewer.begin_frame(sim_time)
 
     def log_state(self, state):
         self.viewer.log_state(state)
@@ -176,6 +189,27 @@ class Example(ball.Example):
     flights analytically and differentiate both arrival times. Resolve
     each impact with small steps until the ball has separated again.
     """
+
+    def __init__(self, viewer, args):
+        super().__init__(viewer, args)
+        if getattr(args, "slow_motion", False):
+            # Display every particle state at 60 Hz. The shot duration and
+            # the two DrakeWarp impact integrations stay unchanged.
+            self.sim_steps *= self.sim_substeps
+            self.frame_dt = self.sim_dt
+            self.sim_substeps = 1
+            if args.viewer != "null":
+                self.viewer.frame_period = 1.0 / (args.render_fps or self.fps)
+
+    @staticmethod
+    def create_parser():
+        parser = ball.Example.create_parser()
+        parser.add_argument(
+            "--slow-motion",
+            action="store_true",
+            help="Show every substep at 60 fps (1/8 speed) or --render-fps.",
+        )
+        return parser
 
     def capture(self):
         """Build the rigid models once Newton has set up its particle scene."""

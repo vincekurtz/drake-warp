@@ -109,3 +109,14 @@ class TestPlayback(unittest.TestCase):
                 example.floor.states[-1].body_qd.numpy()[0, 2], 0
             )
             self.assertLess(example.wall.states[-1].body_qd.numpy()[0, 1], 0)
+
+    def test_ball_slow_motion(self):
+        with wp.ScopedDevice("cpu"):
+            args = Example.create_parser().parse_args(["--slow-motion"])
+            example = Example(Mock(), args)
+            self.assertEqual(example.sim_substeps, 1)
+            self.assertEqual(example.sim_steps + 1, len(example.states))
+            self.assertAlmostEqual(example.sim_steps * example.frame_dt, 0.6)
+            self.assertAlmostEqual(
+                example.sim_steps * example.viewer.frame_period, 4.8
+            )

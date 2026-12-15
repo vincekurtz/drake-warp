@@ -124,6 +124,11 @@ uv run --extra examples python examples/newton_example_shim.py diffsim_ball
 uv run --extra examples python -m examples.trajopt.system_id
 ```
 
+To watch the ball at one-eighth speed, run
+`uv run --extra examples python examples/trajopt/bounce.py --slow-motion`.
+Each 0.6 s shot takes about 4.8 s to play. Add `--render-fps 30` for
+one-sixteenth speed. Playback speed leaves the physics unchanged.
+
 Append `--viewer null --num-frames 80 --test` to run headlessly, compare
 each parameter type against central differences with fresh collisions,
 and check the final estimates or target error. Use `--num-frames 960`
