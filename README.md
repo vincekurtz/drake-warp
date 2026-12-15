@@ -104,6 +104,13 @@ and backward passes for graph replay.
   assumes one floor bounce followed by a hit on the front face of the wall.
   It differentiates the ballistic flights between impacts and resolves
   each impact with 64 hydroelastic steps of 0.4 ms.
+- [Allegro cube reorientation](examples/trajopt/allegro.py) rolls a free
+  50 mm cube across a palm-up left hand. Starting from a neutral grasp,
+  projected Adam optimizes eight sets of 16 joint targets together over
+  0.7 s. The goal is a −170° turn about world Y. The loss measures position
+  and orientation at three times in the last 60 ms. Only the fingers are
+  actuated. The example fits hydroelastic boxes to the palm and finger
+  collision meshes and disables hand self-collision.
 - [System identification](examples/trajopt/system_id.py) fits a uniform
   block’s mass and a shared block–ground friction coefficient across four
   throws with different orientations and spins. A known 50 ms force makes
@@ -123,6 +130,7 @@ Run from the repository root.
 ```sh
 uv run --extra examples python -m examples.trajopt.trajectory
 uv run --extra examples python examples/newton_example_shim.py diffsim_ball
+uv run --extra examples python -m examples.trajopt.allegro
 uv run --extra examples python -m examples.trajopt.system_id
 ```
 
@@ -131,10 +139,20 @@ To watch the ball at one-eighth speed, run
 Each 0.6 s shot takes about 4.8 s to play. Add `--render-fps 30` for
 one-sixteenth speed. Playback speed leaves the physics unchanged.
 
-Append `--viewer null --num-frames 80 --test` to run headlessly, compare
-each parameter type against central differences with fresh collisions,
-and check the final estimates or target error. Use `--num-frames 960`
-for a full cycle of all four throws. The trajectory and identification
+Allegro downloads Newton’s `wonik_allegro` asset on first use. CUDA is
+recommended. It optimizes once before playback, then loops the best
+trajectory. The wireframe shows the goal. Match the gold corners to see
+the rotation. Set `--goal-position X Y Z` in meters and `--goal-rpy R P Y`
+in degrees to change the goal. The default budget is 350 iterations with
+early stopping. Contact transitions can lead to different local minima.
+Use `--viewer null --num-frames 1 --test` to check a final-knot derivative,
+joint target bounds, contact and the 8 mm and 8° hold tolerances.
+
+For the other examples, append `--viewer null --num-frames 80 --test` to run
+headlessly, compare each parameter type against central differences
+with fresh collisions, and check the final estimates or target error.
+Use `--num-frames 960`
+for a full cycle of all four throws. The two-ball and identification
 examples use SciPy’s L-BFGS-B with `--iterations` defaulting to 15. The
 ball example follows Newton’s schedule, showing the first shot and every
 16th update. Use `--verbose` to see each update. See
