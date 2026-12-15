@@ -28,6 +28,7 @@ from copy import copy
 
 import warp as wp
 
+from drake_warp.solve.buffers import packed_batch_size
 from drake_warp.solve.status import GradientStatus, SolveStatus
 
 wp.set_module_options({"enable_backward": False})
@@ -190,6 +191,7 @@ def _add_scaled(
 
 @wp.kernel
 def _pair_product(
+    first: int,
     active: wp.array[int],
     count: wp.array[int],
     gj: wp.array3d[float],
@@ -197,12 +199,13 @@ def _pair_product(
     gx: wp.array2d[wp.float64],
 ):
     """Thread (world, slot row k): (G J x)_k for active slots."""
-    e, r = wp.tid()
+    b, r = wp.tid()
+    e = first + b
     if active[e] and r < 6 * count[e]:
         value = wp.float64(0.0)
         for j in range(x.shape[1]):
-            value += wp.float64(gj[e, r, j]) * x[e, j]
-        gx[e, r] = value
+            value += wp.float64(gj[b, r, j]) * x[e, j]
+        gx[b, r] = value
 
 
 def make_adjoint_operators(Payload, clique_entry):
@@ -228,6 +231,7 @@ def make_adjoint_operators(Payload, clique_entry):
 
     @wp.kernel(module="unique", enable_backward=False)
     def residual(
+        first: int,
         active: wp.array[int],
         count: wp.array[int],
         A: wp.array3d[float],
@@ -242,7 +246,8 @@ def make_adjoint_operators(Payload, clique_entry):
         r: wp.array2d[float],
     ):
         """Thread (world, DOF i): r_i = b_i - (H x)_i, zero if kinematic."""
-        e, i = wp.tid()
+        b, i = wp.tid()
+        e = first + b
         if active[e]:
             if kin[e * x.shape[1] + i]:
                 r[e, i] = 0.0
@@ -251,11 +256,12 @@ def make_adjoint_operators(Payload, clique_entry):
             for j in range(x.shape[1]):
                 value += wp.float64(base(A, diag, cs, rows, e, i, j)) * x[e, j]
             for k in range(6 * count[e]):
-                value += wp.float64(jac[e, k, i]) * gx[e, k]
+                value += wp.float64(jac[b, k, i]) * gx[b, k]
             r[e, i] = wp.float32(wp.float64(rhs[e, i]) - value)
 
     @wp.kernel(module="unique", enable_backward=False)
     def assemble(
+        first: int,
         active: wp.array[int],
         count: wp.array[int],
         A: wp.array3d[float],
@@ -268,7 +274,8 @@ def make_adjoint_operators(Payload, clique_entry):
         H: wp.array3d[float],
     ):
         """Thread (world, i, j) of the padded H; kinematic rows are identity."""
-        e, i, j = wp.tid()
+        b, i, j = wp.tid()
+        e = first + b
         if active[e]:
             h = wp.float64(i == j)
             if (
@@ -279,7 +286,7 @@ def make_adjoint_operators(Payload, clique_entry):
             ):
                 h = wp.float64(base(A, diag, cs, rows, e, i, j))
                 for k in range(6 * count[e]):
-                    h += wp.float64(jac[e, k, i]) * wp.float64(gj[e, k, j])
+                    h += wp.float64(jac[b, k, i]) * wp.float64(gj[b, k, j])
             H[e, i, j] = wp.float32(h)
 
     return residual, assemble
@@ -419,7 +426,7 @@ class AdjointWorkspace:
     """Temporary arrays overwritten by each step of one tape's backward pass.
 
     `slots` is the body-pair slot count S; `jac` and `gj` hold J_c and
-    G_c J_c for the step being reversed, [E, 6S, N].
+    G_c J_c for one batch of the step being reversed, [batch, 6S, N].
     """
 
     def __init__(self, solve, slots):
@@ -430,10 +437,11 @@ class AdjointWorkspace:
         self.pending = wp.empty(1, dtype=int, device=device)
         self.force_seeded = wp.empty(1, dtype=int, device=device)
         self.invalid_reaction = wp.empty(E, dtype=int, device=device)
+        batch = packed_batch_size(E, slots, N)
         self.jac, self.gj = (
-            wp.empty((E, 6 * slots, N), device=device) for _ in range(2)
+            wp.empty((batch, 6 * slots, N), device=device) for _ in range(2)
         )
-        self.gx = wp.empty((E, 6 * slots), dtype=wp.float64, device=device)
+        self.gx = wp.empty((batch, 6 * slots), dtype=wp.float64, device=device)
         self.x = wp.empty((E, N), dtype=wp.float64, device=device)
         self.r = wp.empty((E, N), device=device)
         self.H = wp.empty_like(solve.block_solver.L)
@@ -462,14 +470,12 @@ class VelocityAdjoint:
         self.scale = trace.snapshot(solve.chol_scale)
         self.weight = saved(solve.d_scale)
         self.kin = saved(solve.dof_kinematic)
+        self.all_worlds = solve._ones_envs
         self.pack = None
         if not trace.no_pairs:
             self.pack = (
                 solve.k.pack_pair_hessian_products,
-                (E, solve.num_slots, solve.dof_per_env),
                 [
-                    0,
-                    solve._ones_envs,
                     saved(solve.slots),
                     saved(dyn),
                     solve.dof_per_env,
@@ -529,9 +535,8 @@ class VelocityAdjoint:
                 self.status,
             ],
         )
+        self._packed = False
         if self.require_stationarity:
-            if self.pack is not None:
-                self.launch(*self.pack)
             self._reuse(rhs, 0)
         else:
             self._solve_once(rhs)
@@ -547,8 +552,6 @@ class VelocityAdjoint:
 
     def _factor_once(self, rhs):
         """Assemble and factor H at v for worlds without a forward factor."""
-        if self.pack is not None:
-            self.launch(*self.pack)
         self._factor(rhs)
         self._accept(int(GradientStatus.REFACTORED))
 
@@ -602,27 +605,54 @@ class VelocityAdjoint:
         self._apply_factor()
         self._check(rhs, success, final)
 
+    def _batches(self):
+        """Pack body-pair slots, reusing a single batch across refinements."""
+        work = self.work
+        worlds, dofs = work.x.shape
+        batch, rows = work.gx.shape
+        for first in range(0, worlds, batch):
+            count = min(worlds - first, batch)
+            if self.pack is not None and not self._packed:
+                kernel, inputs = self.pack
+                self.launch(
+                    kernel,
+                    (count, rows // 6, dofs),
+                    [first, self.all_worlds, *inputs],
+                )
+                self._packed = batch == worlds
+            yield first, count
+
     def _check(self, rhs, success, final):
         work = self.work
-        self.launch(
-            _pair_product,
-            work.gx.shape,
-            [work.active, self.base[0], work.gj, work.x, work.gx],
-        )
-        self.launch(
-            self.residual,
-            work.x.shape,
-            [
-                work.active,
-                *self.base,
-                work.jac,
-                work.gx,
-                work.x,
-                rhs,
-                self.kin,
-                work.r,
-            ],
-        )
+        for first, count in self._batches():
+            if self.pack is not None:
+                self.launch(
+                    _pair_product,
+                    (count, work.gx.shape[1]),
+                    [
+                        first,
+                        work.active,
+                        self.base[0],
+                        work.gj,
+                        work.x,
+                        work.gx,
+                    ],
+                )
+            self.launch(
+                self.residual,
+                (count, work.x.shape[1]),
+                [
+                    first,
+                    work.active,
+                    *self.base,
+                    work.jac,
+                    work.gx,
+                    work.x,
+                    rhs,
+                    self.kin,
+                    work.r,
+                ],
+            )
         work.pending.zero_()
         self.launch(
             _check,
@@ -659,18 +689,20 @@ class VelocityAdjoint:
             work.b.shape[:2],
             [self.status, rhs, self.kin, work.b, work.active],
         )
-        self.launch(
-            self.assemble,
-            work.H.shape,
-            [
-                work.active,
-                *self.base,
-                work.jac,
-                work.gj,
-                self.kin,
-                work.H,
-            ],
-        )
+        for first, count in self._batches():
+            self.launch(
+                self.assemble,
+                (count, *work.H.shape[1:]),
+                [
+                    first,
+                    work.active,
+                    *self.base,
+                    work.jac,
+                    work.gj,
+                    self.kin,
+                    work.H,
+                ],
+            )
         self.launch(
             _scale_diagonal,
             self.scale.shape,

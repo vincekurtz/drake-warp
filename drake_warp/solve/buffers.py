@@ -35,6 +35,14 @@ from drake_warp.solve.sizing import (
 _PACKED_JACOBIAN_BYTES = 128 * 1024**2
 
 
+def packed_batch_size(worlds, slots, dofs):
+    """Bound storage for J and GJ, each six float32 rows per slot."""
+    size = 2 * 6 * 4 * slots * dofs
+    if not size:
+        return worlds
+    return min(worlds, max(1, _PACKED_JACOBIAN_BYTES // size))
+
+
 class SolveBuffersMixin:
     """Allocation pass of `DrakeConvexSolve`, mixed into that class."""
 
@@ -233,7 +241,7 @@ class SolveBuffersMixin:
                 ),
             )
         else:
-            batch = min(E, max(1, _PACKED_JACOBIAN_BYTES // max(48 * S * N, 1)))
+            batch = packed_batch_size(E, S, N)
             self.J_pack = zeros((batch, 6 * S, N))
             self.GJ_pack = zeros(self.J_pack.shape)
 

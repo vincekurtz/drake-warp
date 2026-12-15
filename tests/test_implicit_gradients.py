@@ -1,6 +1,7 @@
 """Implicit gradients through `SolverDrake.step` and captured rollouts."""
 
 import unittest
+from unittest.mock import patch
 
 import newton
 import numpy as np
@@ -900,7 +901,12 @@ def test_converged_to_precision(test, device):
     h, n = 0.005, len(_FLOOR_LIMITED_LANDINGS)
     m, x, y, u, c = _cube_landings(device, _FLOOR_LIMITED_LANDINGS)
     s = SolverDrake(m, config=DrakeParams(require_stationarity=True))
-    with wp.Tape() as tape:
+    # Bound packed slot products to three worlds, including a short tail.
+    budget = 3 * 48 * s.convex_solve.num_slots * s.dof_per_env
+    with (
+        patch("drake_warp.solve.buffers._PACKED_JACOBIAN_BYTES", budget),
+        wp.Tape() as tape,
+    ):
         s.step(x, y, u, c, h)
 
     result = s.last_solve_result
