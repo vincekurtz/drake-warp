@@ -7,8 +7,7 @@ from unittest.mock import Mock
 import numpy as np
 import warp as wp
 
-from .bounce import STEPS as BOUNCE_STEPS
-from .bounce import Replay
+from .bounce import SPIN, Example
 from .impact import STEPS, Playback
 from .system_id import STEPS as TOSS_STEPS
 from .system_id import THROWS, N, TossPlayback
@@ -75,25 +74,38 @@ class TestPlayback(unittest.TestCase):
                 playback.gui(ui)
             self.assertEqual(playback.current(), (0, 0, 0))
 
-    def test_bounce_history(self):
+    def test_newton_ball(self):
         with wp.ScopedDevice("cpu"):
-            poses = wp.zeros(BOUNCE_STEPS + 1, dtype=wp.transform)
-            state = SimpleNamespace(body_q=wp.empty(1, dtype=wp.transform))
             viewer = Mock()
-            task = SimpleNamespace(
-                model=SimpleNamespace(state=lambda: state),
-                history=[(1.0, poses), (0.0, poses)],
-            )
-            replay = Replay(viewer, task)
-            for frame, hidden in [(1, True), (Replay.frames + 1, False)]:
-                replay.frame = frame
-                replay.render()
+            viewer.is_paused.return_value = False
+            example = Example(viewer, SimpleNamespace(verbose=False))
+            example.forward()
+            example.render()
+            frames = example.sim_steps + 1
+            self.assertEqual(viewer.log_shapes.call_count, frames)
+            self.assertEqual(viewer.log_shapes.call_args.args[0], "/target")
+            self.assertEqual(viewer.log_scalar.call_count, frames)
+            self.assertEqual(viewer.log_points.call_count, frames)
+            offsets = []
+            for i, call in enumerate(viewer.log_points.call_args_list):
+                state = example.states[i * example.sim_substeps]
+                dots = call.args[1].numpy()
+                offsets.append(dots - state.particle_q.numpy()[0])
                 self.assertEqual(
-                    viewer.log_lines.call_args.kwargs["hidden"], hidden
+                    call.kwargs["colors"].numpy().shape, dots.shape
                 )
-                for call in viewer.log_lines.call_args_list:
-                    count = len(call.args[1])
-                    self.assertEqual(count, len(call.args[2]))
-                    self.assertEqual(
-                        call.kwargs["colors"].numpy().shape, (count, 3)
-                    )
+            np.testing.assert_allclose(
+                np.linalg.norm(offsets, axis=2), example.radius, atol=1e-6
+            )
+            # The free sphere rotates around Y before impact.
+            a = SPIN * example.frame_dt
+            c, s = np.cos(a), np.sin(a)
+            np.testing.assert_allclose(
+                offsets[1],
+                offsets[0] @ [[c, 0, -s], [0, 1, 0], [s, 0, c]],
+                atol=1e-6,
+            )
+            self.assertGreater(
+                example.floor.states[-1].body_qd.numpy()[0, 2], 0
+            )
+            self.assertLess(example.wall.states[-1].body_qd.numpy()[0, 1], 0)

@@ -1,179 +1,309 @@
-"""Aim a hydroelastic ball through a floor bounce and a wall rebound."""
+"""Run Newton's diffsim_ball with DrakeWarp hydroelastic impacts."""
 
 import newton
 import newton.examples
 import numpy as np
 import warp as wp
+from newton.examples.diffsim import example_diffsim_ball as ball
+from scipy.spatial.transform import Rotation
 
 from drake_warp import SolverDrake
 
 from .impact import Rollout
 
-RADIUS = 0.18  # m
-WALL = 0.55  # m
-H = 0.0008  # s
-STEPS = 350
-TARGET = np.array([-0.34, 0.0, 0.94])  # m
+wp.set_module_options({"enable_backward": False})
+
+WALL = 1.75  # near face of Newton’s box [m]
+H = 0.0004  # s
+STEPS = 48
+SPIN = 12.0  # rad/s about Y
 
 
-def make_model():
-    builder = newton.ModelBuilder()
-    SolverDrake.register_custom_attributes(builder)
-    cfg = builder.ShapeConfig(mu=0.0, density=0.0)
-    mass = 0.45
-    ball = builder.add_body(
-        xform=wp.transform(wp.vec3(-0.4, 0.0, 0.36), wp.quat_identity()),
+def _impact_model(radius, mass, *, wall):
+    """Put the contact plane at the local origin to resolve small overlaps."""
+    b = newton.ModelBuilder()
+    SolverDrake.register_custom_attributes(b)
+    body = b.add_body(
         mass=mass,
-        inertia=wp.mat33(np.eye(3) * (0.4 * mass * RADIUS**2)),
+        inertia=wp.mat33(np.eye(3) * (0.4 * mass * radius**2)),
     )
-    builder.add_shape_sphere(
-        ball,
-        radius=RADIUS,
+    cfg = b.ShapeConfig(mu=0.0, density=0.0)
+    b.add_shape_sphere(
+        body,
+        radius=radius,
         cfg=cfg,
-        color=(1.0, 0.34, 0.06),
         custom_attributes={
-            "drake:hydroelastic_modulus": 5.0e4,
-            "drake:hydroelastic_resolution_hint": RADIUS,
+            "drake:hydroelastic_modulus": 2.0e6,
+            "drake:hydroelastic_resolution_hint": radius,
             "drake:contact_dissipation": 0.0,
         },
     )
-    builder.add_ground_plane(cfg=cfg)
-    builder.add_shape_plane(
-        xform=wp.transform(
-            wp.vec3(WALL, 0.0, 0.8),
-            wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -np.pi / 2),
-        ),
-        width=1.6,
-        length=1.4,
-        cfg=cfg,
-        color=(0.12, 0.25, 0.42),
+    if wall:
+        b.add_shape_plane(plane=(0.0, -1.0, 0.0, 0.0), cfg=cfg)
+    else:
+        b.add_ground_plane(cfg=cfg)
+    return b.finalize()
+
+
+@wp.func
+def fly(p: wp.vec3, v: wp.vec3, g: float, t: float):
+    return p + v * t + wp.vec3(0.0, 0.0, 0.5 * g * t * t)
+
+
+@wp.func
+def spin(omega: wp.vec3, t: float):
+    return wp.quat_from_axis_angle(wp.normalize(omega), wp.length(omega) * t)
+
+
+@wp.func
+def set_initial(
+    p: wp.vec3,
+    v: wp.vec3,
+    r: wp.quat,
+    omega: wp.vec3,
+    q: wp.array[float],
+    qd: wp.array[float],
+):
+    for i in range(3):
+        q[i] = p[i]
+        qd[i] = v[i]
+    for i in range(4):
+        q[i + 3] = r[i]
+    for i in range(3):
+        qd[i + 3] = omega[i]
+
+
+@wp.kernel(enable_backward=True)
+def launch(
+    p: wp.array[wp.vec3],
+    v: wp.array[wp.vec3],
+    g: float,
+    radius: float,
+    q: wp.array[float],
+    qd: wp.array[float],
+    time: wp.array[float],
+):
+    """Advance the particle to first touch with the floor."""
+    vz = v[0][2]
+    t = (-vz - wp.sqrt(vz * vz - 2.0 * g * (p[0][2] - radius))) / g
+    time[0] = t
+    omega = wp.vec3(0.0, SPIN, 0.0)
+    set_initial(
+        fly(p[0], v[0], g, t),
+        v[0] + wp.vec3(0.0, 0.0, g * t),
+        spin(omega, t),
+        omega,
+        q,
+        qd,
     )
-    return builder.finalize()
 
 
-class Bounce(Rollout):
-    parameters = ("Horizontal velocity", "Vertical velocity")
-
-    def __init__(self):
-        super().__init__(make_model(), STEPS, H)
-        self.initial = np.array([4.8, -3.0])
-        self.history = []
-        self.bounds = [(4.0, 7.0), (-6.0, -2.0)]
-        self.targets = wp.array(TARGET.reshape(1, 1, 3), dtype=wp.vec3)
-
-    def assign(self, x):
-        self.states[0].joint_qd.assign(
-            np.array([x[0], 0, x[1], 0, 0, 0], dtype=np.float32)
-        )
-
-    def gradient(self):
-        return self.states[0].joint_qd.grad.numpy()[[0, 2]].astype(float)
-
-    def evaluate(self, x, *, backward=True):
-        result = super().evaluate(x, backward=backward)
-        # Keep improving shots, excluding the finite-difference probes.
-        if backward and (not self.history or result[0] < self.history[-1][0]):
-            poses = wp.empty(STEPS + 1, dtype=wp.transform)
-            for t, state in enumerate(self.states):
-                wp.copy(poses, state.body_q, dest_offset=t)
-            self.history.append((result[0], poses))
-        return result
-
-    def report(self):
-        self.error = np.linalg.norm(
-            self.states[-1].body_q.numpy()[0, :3] - TARGET
-        )
-        self.rebound = -self.states[-1].joint_qd.numpy()[0] / self.solution[0]
-        print(f"Launch [vx, vz] {self.solution.round(4)} m/s")
-        print(f"Wall normal speed retained {self.rebound:.1%}")
-        print(f"Target error {1000 * self.error:.4f} mm")
-
-    def check_result(self):
-        path = self.positions()[:, 0]
-        floor = path[:, 2].argmin()
-        wall = path[:, 0].argmax()
-        np.testing.assert_array_less(floor, wall)
-        np.testing.assert_array_less(path[floor, 2], RADIUS)
-        np.testing.assert_array_less(WALL - path[wall, 0], RADIUS)
-        np.testing.assert_array_less(0.8, self.rebound)
-        np.testing.assert_array_less(self.rebound, 1.0)
-        np.testing.assert_array_less(self.error, 0.001)
+@wp.kernel(enable_backward=True)
+def transfer(
+    pose: wp.array[wp.transform],
+    twist: wp.array[wp.spatial_vector],
+    g: float,
+    wall: float,
+    q: wp.array[float],
+    qd: wp.array[float],
+    time: wp.array[float],
+):
+    """Advance from the end of the floor rebound to the wall."""
+    p = wp.transform_get_translation(pose[0])
+    v = wp.spatial_top(twist[0])
+    t = (wall - p[1]) / v[1]
+    time[0] = t
+    omega = wp.spatial_bottom(twist[0])
+    set_initial(
+        fly(p, v, g, t) - wp.vec3(0.0, WALL, 0.0),
+        v + wp.vec3(0.0, 0.0, g * t),
+        spin(omega, t) * wp.transform_get_rotation(pose[0]),
+        omega,
+        q,
+        qd,
+    )
 
 
-class Replay:
-    """Show successive improvements, keeping previous shots in view."""
+@wp.kernel(enable_backward=True)
+def finish(
+    pose: wp.array[wp.transform],
+    twist: wp.array[wp.spatial_vector],
+    g: float,
+    duration: float,
+    first: wp.array[float],
+    second: wp.array[float],
+    target: wp.array[wp.vec3],
+):
+    """Coast for the time left after both impact windows."""
+    t = duration - first[0] - second[0]
+    target[0] = wp.vec3(0.0, WALL, 0.0) + fly(
+        wp.transform_get_translation(pose[0]), wp.spatial_top(twist[0]), g, t
+    )
 
-    frames = STEPS // 5 + 20
 
-    def __init__(self, viewer, task):
+class MarkedBall:
+    """Delegate Newton's rendering and add body-fixed surface markers."""
+
+    def __init__(self, viewer, radius):
         self.viewer = viewer
-        self.task = task
-        self.frame = 0
-        self.state = task.model.state()
-        viewer.set_model(task.model)
-        viewer.set_camera(wp.vec3(-0.8, -2.65, 1.0), -9.0, 74.0)
-        angle = np.linspace(0, 2 * np.pi, 81)
-        ring = TARGET + 1.1 * RADIUS * np.stack(
-            (np.cos(angle), np.zeros_like(angle), np.sin(angle)), axis=1
+        # Spread dots over the sphere using a Fibonacci lattice.
+        n = 18
+        i = np.arange(n)
+        z = 1 - (2 * i + 1) / n
+        phi = i * np.pi * (3 - np.sqrt(5))
+        r = np.sqrt(1 - z * z)
+        self.offsets = radius * np.column_stack(
+            (r * np.cos(phi), r * np.sin(phi), z)
         )
-        self.ring = wp.array(ring, dtype=wp.vec3)
-        self.green = wp.full(
-            len(ring) - 1, wp.vec3(0.2, 1.0, 0.45), dtype=wp.vec3
-        )
-        self.paths = [
-            wp.array(poses.numpy()[::5, :3], dtype=wp.vec3)
-            for _, poses in task.history
-        ]
-        self.active = wp.full(
-            STEPS // 5, wp.vec3(1.0, 0.9, 0.58), dtype=wp.vec3
-        )
-        self.previous = wp.full(
-            STEPS // 5, wp.vec3(0.26, 0.55, 0.82), dtype=wp.vec3
+        self.colors = wp.full(n, wp.vec3(0.025, 0.035, 0.06), dtype=wp.vec3)
+        self.radii = wp.full(n, 0.1 * radius, dtype=float)
+        self.dots = {}
+
+    def __getattr__(self, name):
+        return getattr(self.viewer, name)
+
+    def log_state(self, state):
+        self.viewer.log_state(state)
+        self.viewer.log_points(
+            "/spin", self.dots[state], radii=self.radii, colors=self.colors
         )
 
-    def step(self):
-        self.frame += 1
 
-    def current(self):
-        shot, frame = divmod(max(0, self.frame - 1), self.frames)
-        return shot % len(self.paths), min(5 * frame, STEPS)
+class Example(ball.Example):
+    """Use Newton's particle as the launch parameter and display state.
 
-    def gui(self, ui):
-        shot, _ = self.current()
-        loss = self.task.history[shot][0]
-        ui.text(f"Shot {shot + 1} / {len(self.paths)}")
-        ui.text(f"Target error {10 * np.sqrt(loss):.3f} mm")
+    This shot has two isolated impacts in a known order. Solve the free
+    flights analytically and differentiate both arrival times. Resolve
+    each impact with small steps until the ball has separated again.
+    """
+
+    def capture(self):
+        """Build the rigid models once Newton has set up its particle scene."""
+        self.radius = float(self.model.particle_radius.numpy()[0])
+        self.g = float(self.model.gravity.numpy()[0, 2])
+        mass = float(self.model.particle_mass.numpy()[0])
+        m = _impact_model(self.radius, mass, wall=False)
+        self.floor = Rollout(m, STEPS, H)
+        self.wall = Rollout(
+            _impact_model(self.radius, mass, wall=True), STEPS, H
+        )
+        self.first = wp.zeros(1, requires_grad=True)
+        self.second = wp.zeros(1, requires_grad=True)
+        self.viewer = MarkedBall(self.viewer, self.radius)
+        self.graph = None
+        if m.device.is_cuda and m.device.is_mempool_enabled:
+            super().capture()
+
+    def forward(self):
+        """Return Newton’s squared miss distance [m²] on the active tape."""
+        x = self.states[0]
+        a = self.floor.states[0]
+        wp.launch(
+            launch,
+            1,
+            [
+                x.particle_q,
+                x.particle_qd,
+                self.g,
+                self.radius,
+                a.joint_q,
+                a.joint_qd,
+                self.first,
+            ],
+        )
+        self.floor.solver.reset_runtime_state()
+        self.floor.simulate()
+        a = self.floor.states[-1]
+        b = self.wall.states[0]
+        wp.launch(
+            transfer,
+            1,
+            [
+                a.body_q,
+                a.body_qd,
+                self.g,
+                WALL - self.radius,
+                b.joint_q,
+                b.joint_qd,
+                self.second,
+            ],
+        )
+        self.wall.solver.reset_runtime_state()
+        self.wall.simulate()
+        b = self.wall.states[-1]
+        y = self.states[-1].particle_q
+        wp.launch(
+            finish,
+            1,
+            [
+                b.body_q,
+                b.body_qd,
+                self.g,
+                self.sim_steps * self.frame_dt - 2 * STEPS * H,
+                self.first,
+                self.second,
+                y,
+            ],
+        )
+        wp.launch(ball.loss_kernel, 1, [y, self.target, self.loss])
+        return self.loss
 
     def render(self):
-        shot, t = self.current()
-        poses = self.task.history[shot][1]
-        self.state.body_q.assign(poses[t : t + 1])
-        self.viewer.begin_frame(self.frame / 60.0)
-        self.viewer.log_state(self.state)
-        self.viewer.log_lines(
-            "/target", self.ring[:-1], self.ring[1:], colors=self.green
-        )
-        for i, path in enumerate(self.paths):
-            self.viewer.log_lines(
-                f"/shot_{i}",
-                path[:-1],
-                path[1:],
-                colors=self.active if i == shot else self.previous,
-                hidden=i > shot,
-            )
-        self.viewer.end_frame()
+        # Newton displays the first shot, every 16th and paused steps.
+        paused = self.viewer.is_paused()
+        if (paused and self.train_iter != self.rendered_iter) or (
+            not paused and (self.frame == 0 or self.train_iter % 16 == 0)
+        ):
+            self.sample_frames()
+        super().render()
 
-    def test_final(self):
-        self.task.check_result()
+    def sample_frames(self):
+        """Sample the rigid trajectory at Newton's particle frame times."""
+        first = float(self.first.numpy()[0])
+        second = first + STEPS * H + float(self.second.numpy()[0])
+        # The optimizer already changed particle_qd for the next shot.
+        # Reconstruct this launch from the velocity at first touch.
+        gravity = np.array([0.0, 0.0, self.g])
+        v0 = self.floor.states[0].body_qd.numpy()[0, :3] - first * gravity
+        p0 = self.states[0].particle_q.numpy()[0]
+        # Several frames can share the same post-impact device state.
+        previous = None
+        for i in range(self.sim_steps + 1):
+            state = self.states[i * self.sim_substeps]
+            t = i * self.frame_dt
+            if t < first:
+                p = p0 + t * v0 + 0.5 * t * t * gravity
+                rotation = Rotation.from_rotvec([0, SPIN * t, 0])
+            else:
+                wall = t >= second
+                impact = self.wall if wall else self.floor
+                elapsed = t - (second if wall else first)
+                j = min(int(elapsed / H), STEPS)
+                x = impact.states[j]
+                if previous is not x:
+                    pose = x.body_q.numpy()[0]
+                    twist = x.body_qd.numpy()[0]
+                    previous = x
+                dt = elapsed - j * H
+                p = pose[:3] + dt * twist[:3] + 0.5 * dt * dt * gravity
+                if wall:
+                    p[1] += WALL
+                rotation = Rotation.from_rotvec(
+                    dt * twist[3:]
+                ) * Rotation.from_quat(pose[3:])
+            if 0 < i < self.sim_steps:
+                state.particle_q.assign(p.reshape(1, 3).astype(np.float32))
+            self.viewer.dots[state] = wp.array(
+                p + rotation.apply(self.viewer.offsets), dtype=wp.vec3
+            )
+
+
+def main():
+    viewer, args = newton.examples.init(Example.create_parser())
+    example = Example(viewer, args)
+    example.check_grad()
+    newton.examples.run(example, args)
 
 
 if __name__ == "__main__":
-    parser = newton.examples.create_parser()
-    parser.add_argument("--iterations", type=int, default=12)
-    parser.set_defaults(render_fps=60)
-    viewer, args = newton.examples.init(parser)
-    task = Bounce()
-    if args.test:
-        task.check_gradient()
-    task.optimize(args.iterations)
-    newton.examples.run(Replay(viewer, task), args)
+    main()

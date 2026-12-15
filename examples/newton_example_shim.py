@@ -180,6 +180,15 @@ def main() -> None:
     parser.add_argument("--solver", choices=SOLVERS, default="drake")
     args, example_argv = parser.parse_known_args()
 
+    if args.solver == "drake" and example_argv[:1] == ["diffsim_ball"]:
+        # Newton's example builds a particle solver. Keep its display model
+        # intact and use the dedicated rigid-sphere adapter for dynamics.
+        from examples.trajopt import bounce
+
+        sys.argv = [sys.argv[0], *example_argv[1:]]
+        bounce.main()
+        return
+
     install(args.solver)
     sys.argv = [sys.argv[0], *example_argv]
     newton.examples.main()
