@@ -85,6 +85,46 @@ the solver backend using `examples/newton_example_shim.py`. For instance:
 uv run examples/newton_example_shim.py robot_anymal_c_walk
 ```
 
+### MicroDuck sprint
+
+[MicroDuck](examples/microduck.py) runs the
+[Pollen Robotics sprint actor](https://huggingface.co/pollen-robotics/microduck-sprint-2m-reference)
+at 50 Hz on its [training robot](https://github.com/pollen-robotics/microduck_rl/tree/981a279c6bcec2c1d849af6afe29470337674c31).
+The first run downloads the pinned PyTorch checkpoint, MJCF and meshes.
+Use `--cache` to choose the download directory. PyTorch is only needed by
+this example.
+
+```sh
+for mode in implicit explicit mjwarp; do
+    uv run --extra examples --with torch examples/microduck.py \
+        --mode "$mode" --viewer null --world-count 2 --num-frames 150 --test
+done
+```
+
+Each run reports forward travel, trunk height, and synchronized physics time
+after one warmup frame. CPU policy inference is timed separately. Omit
+`--viewer null --test` for interactive playback. Set `--speed` (default 0.4 m/s) and
+`--substeps` to change the number of physics steps per 20 ms policy period.
+The default four steps give h = 5 ms. The seeded 3–6 step command delay
+is measured in physics steps, so changing h also changes the physical delay.
+
+- `implicit` uses DrakeWarp's BAM drive. The voltage-dependent position
+  gain and back-EMF damping enter the solve with the current-based torque
+  limit. The illustrative motor response time defaults to 1 ms. Use
+  `--time-constant 0` to remove this additional lag.
+- `explicit` and `mjwarp` run the same explicit XL330 firmware on DrakeWarp
+  and Newton's MJWarp backend respectively. They follow
+  [Isaac Lab's Newton BAM drive](https://github.com/isaac-sim/IsaacLab/blob/c1a7c720323868d41a08bf9bf5f741c4ab89c061/source/isaaclab_newton/isaaclab_newton/actuators/bam_kernels.py)
+  and [MJWarp bridge](https://github.com/isaac-sim/IsaacLab/blob/c1a7c720323868d41a08bf9bf5f741c4ab89c061/source/isaaclab_newton/isaaclab_newton/physics/mjwarp_actuator_bridge.py).
+  PWM and current limits determine the applied torque. The previous applied
+  torque and external load set the M6 dry friction budget. Each solver
+  handles dry friction and viscous damping internally.
+
+All modes use a nominal 7.4 V supply with load-dependent sag and the walking
+model's foot contacts. The implicit model uses a linear voltage law and
+DrakeWarp's predicted motor effort for friction. The comparison includes
+these modeling differences as well as the integration scheme.
+
 ## Simulation Example
 
 This is a simple example that drops a sphere onto a ground plane. See the
