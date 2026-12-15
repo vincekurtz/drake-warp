@@ -1,11 +1,14 @@
-"""Run Pollen Robotics' 50 Hz MicroDuck sprint policy on flat ground.
+"""Run Pollen Robotics' 50 Hz MicroDuck policies on flat ground.
 
-    uv run --extra examples --with torch examples/microduck.py --viewer null \
+    uv run --extra examples examples/microduck.py --viewer null \
         --mode implicit --world-count 4 --num-frames 150 --test
 
+Multiple worlds wander independently by default. Set --speed to run
+the straight-line sprint in every world, or --wander for a single walker.
+
 Modes implicit and explicit use DrakeWarp. Mode mjwarp uses the same explicit
-XL330 controller with Newton's SolverMuJoCo. The policy runs on the CPU once
-per frame. Device timing includes the delayed servo updates and physics.
+XL330 controller with Newton's SolverMuJoCo. Device timing includes batched
+ONNX inference, delayed servo updates, and physics.
 """
 
 import hashlib
@@ -18,10 +21,11 @@ from pathlib import Path
 import newton
 import newton.examples
 import numpy as np
-import torch
+import onnx
 import warp as wp
 from frame_timer import FrameTimer
 from newton.solvers import SolverMuJoCo
+from warp_nn.runtime import OnnxRuntime
 
 from drake_warp import BamActuator, DrakeParams, SolverDrake
 
@@ -34,9 +38,15 @@ MODEL_URL = (
 )
 POLICY_URL = (
     "https://huggingface.co/pollen-robotics/microduck-sprint-2m-reference/"
-    "resolve/62afcc461f1d4a5ac22bfbff55ce4900c1afba32/checkpoint.pt"
+    "resolve/62afcc461f1d4a5ac22bfbff55ce4900c1afba32/policy.onnx"
 )
-POLICY_SHA = "77056975196186fae7291ec68f3fd575c866818cb42c3f915743589f2f40b456"
+POLICY_SHA = "adbc1594ccfcafa93ecb3872ab985498207b73e4445a36c5b4f58d9d8701b924"
+WALK_URL = (
+    "https://huggingface.co/pollen-robotics/microduck-policies/"
+    "resolve/236d1835b03ac7b45d962efbf2fe3a6940206112/alpha_walking.onnx"
+)
+WALK_SHA = "e36332d383997d51401897734cd3e79cf5038406feddb18b4d57ecfb141daa6c"
+GRID_SPACING = 1.6  # display offset between world origins [m]
 MODEL_SHA = "80fc4424ed71e430ec4919110dfdb5c714dc1c4e1138e1832a16865cf31eb8c8"
 
 # Servo order in the checkpoint and robot_walk.xml. Angles in radians.
@@ -158,50 +168,104 @@ def _robot(folder, implicit):
     return robot
 
 
-class Policy:
-    """RSL-RL actor with the normalization used by the published export."""
+@wp.kernel
+def _wander(
+    seed: int,
+    remaining: wp.array[int],
+    draws: wp.array[int],
+    twist: wp.array[wp.vec3],
+):
+    """One thread per walker draws a body-frame twist every 1–3 s.
 
-    def __init__(self, folder, worlds, speed):
-        path = _fetch(POLICY_URL, folder / "checkpoint.pt", POLICY_SHA)
-        weights = torch.load(path, map_location="cpu", weights_only=True)[
-            "actor_state_dict"
-        ]
-        self.mean = weights["obs_normalizer._mean"]
-        # The exported RSL-RL normalizer adds 0.01 to the standard deviation.
-        self.scale = weights["obs_normalizer._std"] + 0.01
-        self.layers = [
-            (weights[f"mlp.{i}.weight"], weights[f"mlp.{i}.bias"])
-            for i in (0, 2, 4, 6)
-        ]
-        self.obs = torch.zeros(worlds, 61)
-        self.last_velocity = torch.zeros(worlds, 14)
-        self.obs[:, 48] = speed
-        self.gravity = torch.tensor([[0.0, 0.0, -1.0]]).expand(worlds, 3)
-        self.home = torch.from_numpy(HOME)
+    Hold times count 50 Hz policy frames. Independent random streams keep
+    the same command sequence for a world across solver modes.
+    """
+    w = wp.tid()
+    if remaining[w] == 0:
+        rng = wp.rand_init(seed + w, draws[w])
+        draws[w] += 1
+        twist[w] = wp.vec3(
+            wp.randf(rng, -0.10, 0.28),
+            wp.randf(rng, -0.10, 0.10),
+            wp.randf(rng, -0.95, 0.95),
+        )
+        remaining[w] = wp.randi(rng, 50, 151)
+    remaining[w] -= 1
 
-    @torch.inference_mode()
-    def __call__(self, state):
-        q = torch.from_numpy(state.joint_q.numpy().reshape(-1, 21))
-        v = torch.from_numpy(state.joint_qd.numpy().reshape(-1, 20))
-        # Rotate world angular velocity and gravity into the trunk.
-        axis = q[:, 3:6]
 
-        def local(x):
-            t = 2 * torch.linalg.cross(axis, x)
-            return x - q[:, 6:7] * t + torch.linalg.cross(axis, t)
+@wp.kernel
+def _observe(
+    q: wp.array[float],
+    v: wp.array[float],
+    home: wp.array[float],
+    twist: wp.array[wp.vec3],
+    wander: int,
+    last_velocity: wp.array2d[float],
+    obs: wp.array2d[float],
+):
+    """One thread per world packs the 61 inputs of the actor.
 
-        self.obs[:, :3] = local(v[:, 3:6])
-        self.obs[:, 3:6] = local(self.gravity)
-        self.obs[:, 6:20] = q[:, 7:] - self.home
+    The last action persists in columns 34–47. The twist occupies columns
+    48–50 [m/s, m/s, rad/s]. Head and body pose commands stay zero.
+    """
+    w = wp.tid()
+    p = 21 * w
+    d = 20 * w
+    rotation = wp.quat(q[p + 3], q[p + 4], q[p + 5], q[p + 6])
+    omega = wp.quat_rotate_inv(rotation, wp.vec3(v[d + 3], v[d + 4], v[d + 5]))
+    gravity = wp.quat_rotate_inv(rotation, wp.vec3(0.0, 0.0, -1.0))
+    for i in range(3):
+        obs[w, i] = omega[i]
+        obs[w, 3 + i] = gravity[i]
+    for i in range(14):
+        obs[w, 6 + i] = q[p + 7 + i] - home[i]
         # Training delays encoder velocity by one 20 ms control period.
-        self.obs[:, 20:34] = self.last_velocity
-        self.last_velocity.copy_(v[:, 6:])
-        x = (self.obs - self.mean) / self.scale
-        for w, b in self.layers[:-1]:
-            x = torch.nn.functional.elu(torch.nn.functional.linear(x, w, b))
-        action = torch.nn.functional.linear(x, *self.layers[-1])
-        self.obs[:, 34:48] = action
-        return (self.home + action).numpy()
+        obs[w, 20 + i] = last_velocity[w, i]
+        last_velocity[w, i] = v[d + 6 + i]
+    velocity = twist[w]
+    if wander != 0:
+        # Near the edge of the display cell, blend toward walking back to
+        # the world origin. Only the policy command changes.
+        offset = wp.vec3(q[p], q[p + 1], 0.0)
+        radius = wp.length(offset)
+        if radius > 0.32:
+            local = wp.quat_rotate_inv(rotation, -offset / radius)
+            inward = wp.vec3(0.20 * local[0], 0.15 * local[1], velocity[2])
+            velocity = wp.lerp(
+                velocity, inward, wp.min(1.0, (radius - 0.32) / 0.25)
+            )
+    for i in range(3):
+        obs[w, 48 + i] = velocity[i]
+
+
+@wp.kernel
+def _act(
+    action: wp.array2d[float],
+    home: wp.array[float],
+    obs: wp.array2d[float],
+    command: wp.array2d[float],
+):
+    """One thread per servo saves the action and sets its target [rad]."""
+    w, i = wp.tid()
+    obs[w, 34 + i] = action[w, i]
+    command[w, i] = home[i] + action[w, i]
+
+
+def _load_policy(folder, observations, wander):
+    """Allow one inference call for all worlds in the batch."""
+    if wander:
+        path = _fetch(WALK_URL, folder / "alpha_walking.onnx", WALK_SHA)
+    else:
+        path = _fetch(POLICY_URL, folder / "policy.onnx", POLICY_SHA)
+    model = onnx.load(path)
+    for value in (*model.graph.input, *model.graph.output):
+        value.type.tensor_type.shape.dim[0].dim_param = "batch"
+    with tempfile.TemporaryDirectory() as tmp:
+        batched = Path(tmp) / "batched.onnx"
+        onnx.save(model, batched)
+        policy = OnnxRuntime(str(batched), device=observations.device)
+    policy.prepare({"obs": observations})
+    return policy
 
 
 @wp.kernel
@@ -310,21 +374,39 @@ class Example:
         self.viewer = viewer
         if args.substeps < 1 or args.world_count < 1:
             raise ValueError("substeps and world-count must be positive")
-        self.speed = args.speed
+        self.wander = args.wander or (
+            args.speed is None and args.world_count > 1
+        )
+        self.seed = args.seed
+        self.speed = 0.4 if args.speed is None else args.speed
         self.mode = args.mode
         self.worlds = n = args.world_count
         self.sim_time = 0.0
+        self.max_displacement = 0.0
         self.substeps = args.substeps
         self.dt = 0.02 / self.substeps
         self.timer = FrameTimer(args, 0.02, self.substeps, n)
         folder = args.cache
-        torch.set_num_threads(1)
-        self.policy = Policy(folder, n, args.speed)
+        self.home = wp.array(HOME, dtype=float)
+        self.observations = wp.zeros((n, 61), dtype=float)
+        self.last_velocity = wp.zeros((n, 14), dtype=float)
+        self.twist = wp.full(n, wp.vec3(self.speed, 0.0, 0.0), dtype=wp.vec3)
+        self.remaining = wp.zeros(n, dtype=int)
+        self.draws = wp.zeros(n, dtype=int)
+        self.policy = _load_policy(folder, self.observations, self.wander)
         implicit = self.mode == "implicit"
         robot = _robot(folder / "model", implicit)
         builder = newton.ModelBuilder()
         builder.rigid_gap = 0.002
-        builder.replicate(robot, n)
+        if self.wander:
+            rng = np.random.default_rng(self.seed)
+            for yaw in rng.uniform(-np.pi, np.pi, n):
+                heading = wp.quat_from_axis_angle(
+                    wp.vec3(0.0, 0.0, 1.0), float(yaw)
+                )
+                builder.add_world(robot, xform=wp.transform(wp.vec3(), heading))
+        else:
+            builder.replicate(robot, n)
         builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=1.0))
         self.model = m = builder.finalize()
         self.control = m.control()
@@ -393,8 +475,14 @@ class Example:
                 )
                 self.load = self.obs.joint_external_f
         viewer.set_model(m)
-        viewer.set_world_offsets((0.0, 0.5, 0.0))
-        viewer.set_camera(wp.vec3(0.5, -1.1, 0.4), -14.0, 90.0)
+        viewer.set_world_offsets((GRID_SPACING, GRID_SPACING, 0.0))
+        if self.wander or n > 1:
+            span = GRID_SPACING * np.ceil(np.sqrt(n))
+            viewer.set_camera(
+                wp.vec3(0.0, -0.75 * span, 0.95 * span), -50.0, 90.0
+            )
+        else:
+            viewer.set_camera(wp.vec3(0.5, -1.1, 0.4), -14.0, 90.0)
         self.graph = None
         # An even step count returns the state to the same buffer on replay.
         if wp.get_device().is_cuda and self.substeps % 2 == 0:
@@ -403,6 +491,31 @@ class Example:
             self.graph = capture.graph
 
     def simulate(self):
+        if self.wander:
+            wp.launch(
+                _wander,
+                self.worlds,
+                inputs=[self.seed, self.remaining, self.draws, self.twist],
+            )
+        wp.launch(
+            _observe,
+            self.worlds,
+            inputs=[
+                self.state.joint_q,
+                self.state.joint_qd,
+                self.home,
+                self.twist,
+                int(self.wander),
+                self.last_velocity,
+                self.observations,
+            ],
+        )
+        action = self.policy({"obs": self.observations})["actions"]
+        wp.launch(
+            _act,
+            self.command.shape,
+            inputs=[action, self.home, self.observations, self.command],
+        )
         m = self.model
         c = self.control
         for _ in range(self.substeps):
@@ -468,8 +581,6 @@ class Example:
             self.state, self.out = self.out, self.state
 
     def step(self):
-        with self.timer.host("policy"):
-            self.command.assign(self.policy(self.state))
         with self.timer.physics():
             if self.graph:
                 wp.capture_launch(self.graph)
@@ -482,8 +593,16 @@ class Example:
         self.viewer.log_state(self.state)
         self.viewer.end_frame()
 
+    def test_post_step(self):
+        """Walkers may return to their origin before the final frame."""
+        if self.wander:
+            q = self.state.joint_q.numpy().reshape(-1, 21)
+            self.max_displacement = max(
+                self.max_displacement, np.linalg.norm(q[:, :2], axis=1).max()
+            )
+
     def test_final(self):
-        """Every sprint should finish upright and make forward progress."""
+        """Check balance in both tasks and forward progress in the sprint."""
         q = self.state.joint_q.numpy().reshape(-1, 21)
         upright = 1.0 - 2.0 * np.sum(q[:, 3:5] ** 2, axis=1)
         if (
@@ -493,7 +612,14 @@ class Example:
         ):
             raise ValueError(f"Unstable MicroDuck pose {q[:, :7]}")
 
-        if self.sim_time >= 1.0 and self.speed > 0.0 and np.any(q[:, 0] <= 0.0):
+        if self.wander:
+            if self.sim_time >= 1.0 and self.max_displacement <= 0.01:
+                raise ValueError(
+                    "No walker moved away from its starting position"
+                )
+        elif (
+            self.sim_time >= 1.0 and self.speed > 0.0 and np.any(q[:, 0] <= 0.0)
+        ):
             raise ValueError(f"Failed to advance along x [m] {q[:, 0]}")
 
     @staticmethod
@@ -506,8 +632,22 @@ class Example:
             choices=("implicit", "explicit", "mjwarp"),
             default="implicit",
         )
+        task = parser.add_mutually_exclusive_group()
+        task.add_argument(
+            "--speed",
+            type=float,
+            help="Straight sprint [m/s], default 0.4 for one world",
+        )
+        task.add_argument(
+            "--wander",
+            action="store_true",
+            help="Random walking commands (default with multiple worlds)",
+        )
         parser.add_argument(
-            "--speed", type=float, default=0.4, help="Forward command [m/s]"
+            "--seed",
+            type=int,
+            default=0,
+            help="Random headings and walking commands",
         )
         parser.add_argument(
             "--substeps",
@@ -537,9 +677,14 @@ if __name__ == "__main__":
     example = Example(viewer, args)
     newton.examples.run(example, args)
     q = example.state.joint_q.numpy().reshape(-1, 21)
+    travel = (
+        f"mean displacement {np.linalg.norm(q[:, :2], axis=1).mean():.3f} m"
+        if example.wander
+        else f"mean x {q[:, 0].mean():.3f} m"
+    )
     print(
         f"{args.mode} after {example.sim_time:.2f} s"
-        f" mean x {q[:, 0].mean():.3f} m,"
+        f" {travel},"
         f" minimum height {q[:, 2].min():.3f} m"
     )
     example.timer.print()

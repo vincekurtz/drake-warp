@@ -85,26 +85,42 @@ the solver backend using `examples/newton_example_shim.py`. For instance:
 uv run examples/newton_example_shim.py robot_anymal_c_walk
 ```
 
-### MicroDuck sprint
+### MicroDuck
 
-[MicroDuck](examples/microduck.py) runs the
-[Pollen Robotics sprint actor](https://huggingface.co/pollen-robotics/microduck-sprint-2m-reference)
-at 50 Hz on its [training robot](https://github.com/pollen-robotics/microduck_rl/tree/981a279c6bcec2c1d849af6afe29470337674c31).
-The first run downloads the pinned PyTorch checkpoint, MJCF and meshes.
-Use `--cache` to choose the download directory. PyTorch is only needed by
-this example.
+Run nine robots in a grid with independent walking commands.
+
+```sh
+uv run --extra examples examples/microduck.py --world-count 9
+```
+
+With multiple worlds, each robot starts at a random heading and draws
+forward, sideways, and yaw commands every 1–3 seconds. As it approaches
+the edge of its grid cell, the walking command gradually guides it back.
+The grid is for display. Robots in separate worlds cannot collide.
+Use `--seed` to change the headings and command sequences.
+
+A single robot defaults to a straight sprint at 0.4 m/s. Use `--wander`
+to make it roam, or `--speed 0.4` for a straight sprint in every world.
+The [example](examples/microduck.py) runs Pollen Robotics’
+[walking](https://huggingface.co/pollen-robotics/microduck-policies)
+or [sprint](https://huggingface.co/pollen-robotics/microduck-sprint-2m-reference)
+policy at 50 Hz. The first run downloads the selected ONNX policy and the
+[robot model and meshes](https://github.com/pollen-robotics/microduck_rl/tree/981a279c6bcec2c1d849af6afe29470337674c31).
+Use `--cache` to choose the download directory.
+
+Compare all three modes headlessly with the same random seed.
 
 ```sh
 for mode in implicit explicit mjwarp; do
-    uv run --extra examples --with torch examples/microduck.py \
-        --mode "$mode" --viewer null --world-count 2 --num-frames 150 --test
+    uv run --extra examples examples/microduck.py \
+        --mode "$mode" --viewer null --world-count 9 --num-frames 600 --test
 done
 ```
 
-Each run reports forward travel, trunk height, and synchronized physics time
-after one warmup frame. CPU policy inference is timed separately. Omit
-`--viewer null --test` for interactive playback. Set `--speed` (default 0.4 m/s) and
-`--substeps` to change the number of physics steps per 20 ms policy period.
+Each run reports mean displacement, minimum trunk height, and synchronized
+frame time after one warmup frame. Timing includes batched ONNX inference
+on the simulation device, servo updates, and physics.
+Use `--substeps` to change the number of physics steps per 20 ms policy period.
 The default four steps give h = 5 ms. The seeded 3–6 step command delay
 is measured in physics steps, so changing h also changes the physical delay.
 
