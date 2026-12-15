@@ -52,8 +52,9 @@ F8 = wp.types.vector(length=MAX_POLYGON_VERTICES, dtype=wp.float32)
 # `_tet_edge_vertices`, in an order whose right-handed normal points along
 # the plane normal; the face table gives the tetrahedron face (indexed by
 # its opposite vertex) carrying the polygon edge from cut edge i to i + 1.
-# A -1 ends a row. Each row is packed into one int, 3 bits per entry holding
-# entry + 1, so a kernel selects it with an unrolled compare chain instead of
+# A -1 ends a row. Each row is packed into one int, 3 bits per entry. Edges are
+# offset by one for the -1 terminator, faces are packed as in `Polygon`.
+# A kernel selects it with an unrolled compare chain instead of
 # indexing a constant table, which Warp would copy into local memory.
 _MARCHING_TETS_EDGE_TABLE = (
     (-1, -1, -1, -1),  # 0000
@@ -93,15 +94,17 @@ _MARCHING_TETS_FACE_TABLE = (
 )
 
 
-def _pack_row(row) -> int:
-    return sum((entry + 1) << (3 * i) for i, entry in enumerate(row))
+def _pack_row(row, offset) -> int:
+    return sum(
+        (entry + offset) << (3 * i) for i, entry in enumerate(row) if entry >= 0
+    )
 
 
 _MARCHING_TETS_EDGE_ROWS = tuple(
-    _pack_row(r) for r in _MARCHING_TETS_EDGE_TABLE
+    _pack_row(r, 1) for r in _MARCHING_TETS_EDGE_TABLE
 )
 _MARCHING_TETS_FACE_ROWS = tuple(
-    _pack_row(r) for r in _MARCHING_TETS_FACE_TABLE
+    _pack_row(r, 0) for r in _MARCHING_TETS_FACE_TABLE
 )
 
 
@@ -264,6 +267,8 @@ class HydroelasticContactOutput:
     rigid_contact_margin1: wp.array[wp.float32]
     rigid_contact_stiffness: wp.array[wp.float32]
     rigid_contact_dissipation: wp.array[wp.float32]
+    # Emitted tet pairs retained by a tape (empty for forward-only use).
+    gradient_tets: wp.array[wp.vec2i]
     surface_enabled: int
     # Vertex count of each polygon and its vertices p_WV and pressures, 8
     # per contact.
@@ -282,12 +287,15 @@ class HydroelasticContactOutput:
 class Polygon:
     """A convex planar polygon in frame M: `n` vertices in `p`.
 
-    Drake also tracks the tetrahedron face under each edge for its
-    breadth-first traversal; the BVH candidate search here does not need it.
+    As in Drake's traversal, each directed edge carries its supporting
+    tetrahedron face. The analytic derivative uses these during replay.
+    Bits [3i, 3i+3) of `faces` give the face of edge i → (i+1) mod n,
+    numbered 0–3 for M, 4–7 for N.
     """
 
     n: int
     p: P8
+    faces: int
 
 
 @wp.struct
@@ -375,6 +383,7 @@ def _slice_tet_with_plane(
             t = da / (da - db)
             pts[i] = pa + t * (pb - pa)
             count += 1
+    poly.faces = _marching_tets_face_row(code)
     poly.n = count
     poly.p = pts
     return poly
@@ -393,6 +402,7 @@ def _remove_nearly_duplicate_vertices(
     out = Polygon()
     out_pts = P8()
     count = int(0)
+    faces = int(0)
     for i in range(n):
         keep = bool(True)
         if count > 0:
@@ -402,6 +412,11 @@ def _remove_nearly_duplicate_vertices(
         if keep:
             out_pts[count] = pts[i]
             count += 1
+        # A collapsed edge takes the next vertex's outgoing face.
+        shift = 3 * (count - 1)
+        face = (poly.faces >> (3 * i)) & 7
+        faces = (faces & ~(7 << shift)) | (face << shift)
+    out.faces = faces
     if count >= 3:
         diff = out_pts[0] - out_pts[count - 1]
         if wp.dot(diff, diff) < tolerance_squared:
@@ -413,7 +428,7 @@ def _remove_nearly_duplicate_vertices(
 
 @wp.func
 def _clip_polygon_by_half_space(
-    poly: Polygon, outward_M: wp.vec3, p_MA: wp.vec3
+    poly: Polygon, outward_M: wp.vec3, p_MA: wp.vec3, face_N: int
 ) -> Polygon:
     """One pass of Drake's `IntersectTetrahedra` clipping loop.
 
@@ -428,7 +443,9 @@ def _clip_polygon_by_half_space(
     out = Polygon()
     out_pts = P8()
     count = int(0)
+    faces = int(0)
     for i in range(n):
+        face = (poly.faces >> (3 * i)) & 7
         j = i + 1
         if j == n:
             j = 0
@@ -436,17 +453,17 @@ def _clip_polygon_by_half_space(
         dj = distances[j]
         if di <= wp.float32(0.0):
             out_pts[count] = pts[i]
+            faces |= face << (3 * count)
             count += 1
-            if dj > wp.float32(0.0):
-                wa = dj / (dj - di)
-                wb = wp.float32(1.0) - wa
-                out_pts[count] = wa * pts[i] + wb * pts[j]
-                count += 1
-        elif dj <= wp.float32(0.0):
+            # Leaving the retained region starts an edge on N.
+            face = 4 + face_N
+        if (di <= wp.float32(0.0)) != (dj <= wp.float32(0.0)):
             wa = dj / (dj - di)
             wb = wp.float32(1.0) - wa
             out_pts[count] = wa * pts[i] + wb * pts[j]
+            faces |= face << (3 * count)
             count += 1
+    out.faces = faces
     out.n = count
     out.p = out_pts
     return out
@@ -561,6 +578,8 @@ def _emit_contact(
     out.rigid_contact_margin1[index] = wp.float32(0.0)
     out.rigid_contact_stiffness[index] = summary.area * g
     out.rigid_contact_dissipation[index] = dissipation
+    if out.gradient_tets.shape[0] != 0:
+        out.gradient_tets[index] = wp.vec2i(tet_M, tet_N)
     if out.surface_enabled != 0:
         out.surface_vertex_count[index] = poly.n
         pts = poly.p
@@ -667,32 +686,15 @@ def _is_normal_along_gradient(nhat: wp.vec3, grad_p: wp.vec3) -> bool:
 
 
 @wp.func
-def _calc_contact_polygon(
+def _intersect_tets(
     geom: HydroelasticGeometryData,
-    out: HydroelasticContactOutput,
-    shape_M: int,
-    shape_N: int,
-    body_M: int,
-    body_N: int,
-    body_q: wp.array[wp.transform],
-    X_WM: wp.transform,
     X_MN: wp.transform,
     tet_M: int,
     tet_N: int,
-    pM0: wp.vec3,
-    pM1: wp.vec3,
-    pM2: wp.vec3,
-    pM3: wp.vec3,
     duplicate_tolerance_squared: wp.float32,
-    dissipation: wp.float32,
-):
-    """Drake's `VolumeIntersector::CalcContactPolygon` for one tet pair.
-
-    Finds the equilibrium plane of the two linear pressure functions in
-    frame M, rejects it unless its normal is along ∇p_M and against ∇p_N,
-    slices tet_M with it, clips the slice by tet_N's four faces, and emits
-    the surviving polygon as a contact.
-    """
+    check_bounds: bool,
+) -> Polygon:
+    """Slice M by the equilibrium plane and clip the polygon to N."""
     grad_f0_M = geom.tet_grad_p_M[tet_M]
     f0_Mo = geom.tet_p_Mo[tet_M]
     grad_f1_N = geom.tet_grad_p_M[tet_N]
@@ -707,22 +709,29 @@ def _calc_contact_polygon(
     n_M = grad_f0_M - grad_f1_M
     magnitude = wp.length(n_M)
     if magnitude <= wp.float32(0.0):
-        return
+        return Polygon()
     nhat_M = n_M / magnitude
     p_MQ = ((f1_Mo - f0_Mo) / magnitude) * nhat_M
     displacement = wp.dot(nhat_M, p_MQ)
 
     if not _is_normal_along_gradient(nhat_M, grad_f0_M):
-        return
+        return Polygon()
     if not _is_normal_along_gradient(
         wp.transform_vector(X_NM, -nhat_M), grad_f1_N
     ):
-        return
+        return Polygon()
 
-    poly = _slice_tet_with_plane(pM0, pM1, pM2, pM3, nhat_M, displacement)
+    poly = _slice_tet_with_plane(
+        _tet_vertex(geom, tet_M, 0),
+        _tet_vertex(geom, tet_M, 1),
+        _tet_vertex(geom, tet_M, 2),
+        _tet_vertex(geom, tet_M, 3),
+        nhat_M,
+        displacement,
+    )
     poly = _remove_nearly_duplicate_vertices(poly, duplicate_tolerance_squared)
     if poly.n < 3:
-        return
+        return Polygon()
 
     # Bounds pre-rejection, exact up to the duplicate tolerance: the clipped
     # polygon is the intersection of the plane's cuts through tet_M and
@@ -734,13 +743,14 @@ def _calc_contact_polygon(
     q1 = wp.transform_point(X_MN, _tet_vertex(geom, tet_N, 1))
     q2 = wp.transform_point(X_MN, _tet_vertex(geom, tet_N, 2))
     q3 = wp.transform_point(X_MN, _tet_vertex(geom, tet_N, 3))
-    cut_N = _slice_tet_with_plane(q0, q1, q2, q3, nhat_M, displacement)
-    if cut_N.n < 3:
-        return
-    if not _polygon_bounds_overlap(
-        poly, cut_N, wp.sqrt(duplicate_tolerance_squared)
-    ):
-        return
+    if check_bounds:
+        cut_N = _slice_tet_with_plane(q0, q1, q2, q3, nhat_M, displacement)
+        if cut_N.n < 3:
+            return Polygon()
+        if not _polygon_bounds_overlap(
+            poly, cut_N, wp.sqrt(duplicate_tolerance_squared)
+        ):
+            return Polygon()
 
     # Clip by the four faces of tet_N. Face f lies opposite vertex f, so any
     # other vertex, here (f + 1) % 4, is a point on its plane.
@@ -755,16 +765,47 @@ def _calc_contact_polygon(
         outward_M = wp.transform_vector(
             X_MN, -geom.tet_inward_normal_M[4 * tet_N + face]
         )
-        poly = _clip_polygon_by_half_space(poly, outward_M, p_MA)
+        poly = _clip_polygon_by_half_space(poly, outward_M, p_MA, face)
         if poly.n == 0:
-            return
-    poly = _remove_nearly_duplicate_vertices(poly, duplicate_tolerance_squared)
+            return Polygon()
+    return _remove_nearly_duplicate_vertices(poly, duplicate_tolerance_squared)
+
+
+@wp.func
+def _calc_contact_polygon(
+    geom: HydroelasticGeometryData,
+    out: HydroelasticContactOutput,
+    shape_M: int,
+    shape_N: int,
+    body_M: int,
+    body_N: int,
+    body_q: wp.array[wp.transform],
+    X_WM: wp.transform,
+    X_MN: wp.transform,
+    tet_M: int,
+    tet_N: int,
+    duplicate_tolerance_squared: wp.float32,
+    dissipation: wp.float32,
+):
+    """Drake's `VolumeIntersector::CalcContactPolygon` for one tet pair.
+
+    Finds the equilibrium plane of the two linear pressure functions in
+    frame M, rejects it unless its normal is along ∇p_M and against ∇p_N,
+    slices tet_M with it, clips the slice by tet_N's four faces, and emits
+    the surviving polygon as a contact.
+    """
+    poly = _intersect_tets(
+        geom, X_MN, tet_M, tet_N, duplicate_tolerance_squared, True
+    )
     if poly.n < 3:
         return
 
     summary = _summarize_polygon(poly)
     if not summary.area > MIN_FACE_AREA:
         return
+    grad_f0_M = geom.tet_grad_p_M[tet_M]
+    f0_Mo = geom.tet_p_Mo[tet_M]
+    grad_f1_M = wp.transform_vector(X_MN, geom.tet_grad_p_M[tet_N])
     p0 = wp.dot(grad_f0_M, summary.centroid) + f0_Mo
     # Both gradients taken positive into their bodies along the face normal
     # (out of N, into M).
@@ -924,6 +965,26 @@ def _tets_separated_by_faces(
 
 
 @wp.func
+def _slice_half_space(
+    geom: HydroelasticGeometryData,
+    X_MN: wp.transform,
+    tet_M: int,
+) -> Polygon:
+    nhat_M = wp.transform_vector(
+        X_MN, wp.vec3(wp.float32(0.0), wp.float32(0.0), wp.float32(1.0))
+    )
+    displacement = wp.dot(nhat_M, wp.transform_get_translation(X_MN))
+    return _slice_tet_with_plane(
+        _tet_vertex(geom, tet_M, 0),
+        _tet_vertex(geom, tet_M, 1),
+        _tet_vertex(geom, tet_M, 2),
+        _tet_vertex(geom, tet_M, 3),
+        nhat_M,
+        displacement,
+    )
+
+
+@wp.func
 def _half_space_contact(
     geom: HydroelasticGeometryData,
     out: HydroelasticContactOutput,
@@ -941,18 +1002,7 @@ def _half_space_contact(
     rigid half-space N, whose boundary is the plane z = 0 of frame N with
     outward normal Nz. The face normal is the plane normal, gN = ∞ and
     g = gM."""
-    nhat_M = wp.transform_vector(
-        X_MN, wp.vec3(wp.float32(0.0), wp.float32(0.0), wp.float32(1.0))
-    )
-    displacement = wp.dot(nhat_M, wp.transform_get_translation(X_MN))
-    poly = _slice_tet_with_plane(
-        _tet_vertex(geom, tet_M, 0),
-        _tet_vertex(geom, tet_M, 1),
-        _tet_vertex(geom, tet_M, 2),
-        _tet_vertex(geom, tet_M, 3),
-        nhat_M,
-        displacement,
-    )
+    poly = _slice_half_space(geom, X_MN, tet_M)
     if poly.n < 3:
         return
     summary = _summarize_polygon(poly)
@@ -1151,10 +1201,6 @@ def hydroelastic_candidate_polygons(
             pairs.active_X_MN[slot],
             tet_M,
             tet_N,
-            _tet_vertex(geom, tet_M, 0),
-            _tet_vertex(geom, tet_M, 1),
-            _tet_vertex(geom, tet_M, 2),
-            _tet_vertex(geom, tet_M, 3),
             scalars[1],
             scalars[0],
         )
