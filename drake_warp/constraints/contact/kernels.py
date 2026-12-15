@@ -192,9 +192,12 @@ def eval_patch_quantities(
 
     slot_cost[env, p] = cost
     Gamma_BBcm_W[env, p] = wp.spatial_vector(Gamma_f, Gamma_t)
-    # ShiftSpatialForce(Gamma_BBcm_W, p_AB): the same impulse about A's COM.
+    # Warp skips the dynamic loop when replaying the forward values in
+    # backward. Read the stored impulse so the adjoint of p_AB × Γ uses
+    # the final sum even on replay. Each thread owns its slot.
+    patch_impulse = wp.spatial_top(Gamma_BBcm_W[env, p])
     minus_Gamma_AAcm_W[env, p] = wp.spatial_vector(
-        Gamma_f, Gamma_t + wp.cross(p_AB, Gamma_f)
+        Gamma_f, Gamma_t + wp.cross(p_AB, patch_impulse)
     )
     G_ww[env, p] = acc_ww
     G_wv[env, p] = acc_wv

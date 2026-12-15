@@ -683,6 +683,51 @@ def test_contact(test, device):
             _check_step_derivative(a, index, contact_loss, eps, rtol=0.003)
 
 
+def test_patch_moment_arm(test, device):
+    """Translating the lower cube in x changes the patch's moment arm.
+
+    Both impulses act at the same point. A vertical impulse γ on the upper
+    cube gives the pair a total spin impulse −Δx γ about y, where Δx is
+    the lower cube's x coordinate relative to the upper cube. At Δx = 0
+    its derivative is −γ, independent of the derivative of γ itself.
+    """
+    m = fixtures.two_cubes(device=device, num_worlds=1).newton_model
+    m.gravity.zero_()
+    m.shape_material_mu.zero_()
+    _, shapes = fixtures.find_shapes(m)
+    contacts = fixtures.make_contacts(
+        device,
+        2,
+        [
+            (shapes[0], shapes[1], (0, y, 0.02), (0, y, -0.02), (0, 0, 1))
+            for y in (-0.01, 0.01)
+        ],
+        stiffness=1000.0,
+    )
+    solver = SolverDrake(
+        m, config=DrakeParams(require_stationarity=True, newton_tolerance=1e-7)
+    )
+    x, y = (m.state(requires_grad=True) for _ in range(2))
+    q = x.joint_q.numpy().copy()
+    q[9] -= 0.002
+    x.joint_q.assign(q)
+    seed = np.zeros(12, dtype=np.float32)
+    seed[[4, 10]] = m.body_inertia.numpy()[:, 1, 1]
+
+    def spin():
+        solver.reset_runtime_state()
+        solver.step(x, y, None, contacts, 0.005)
+        return float(seed @ y.joint_qd.numpy())
+
+    with wp.Tape() as tape:
+        solver.step(x, y, None, contacts, 0.005)
+    tape.backward(grads={y.joint_qd: wp.array(seed, device=device)})
+    impulse = m.body_mass.numpy()[1] * y.joint_qd.numpy()[8]
+    test.assertGreater(impulse, 0.0)
+    np.testing.assert_allclose(x.joint_q.grad.numpy()[0], -impulse, rtol=1e-5)
+    _check_step_derivative(x.joint_q, 0, spin, 0.0001)
+
+
 def test_contact_force_mirror(test, device):
     """A smaller contact buffer can receive and seed the mirrored force."""
     m = fixtures.free_cube(device=device).newton_model
@@ -1406,6 +1451,7 @@ for case in [
     test_force_observations,
     test_reused_observation,
     test_contact,
+    test_patch_moment_arm,
     test_contact_force_mirror,
     test_failures,
     test_converged_to_precision,
