@@ -1,6 +1,7 @@
 """Keep cached DOF payload gates live after model notifications."""
 
 import copy
+import itertools
 import unittest
 
 import newton
@@ -60,7 +61,13 @@ class TestLiveDofGates(unittest.TestCase):
         payload = constraints.Payload()
         payload.drives = copy.copy(drives.data)
         payload.limits = copy.copy(limits.data)
-        for active in (True, False, True):
+        # Unrecorded steps fuse clearing and building; recorded steps split
+        # them. Both must clear a row deactivated since the last build.
+        split = (constraints.clear_kernel, constraints.build_kernel)
+        fused = (constraints.clear_build_kernel,)
+        for active, kernels in itertools.product(
+            (True, False, True), (split, fused)
+        ):
             model.joint_target_ke.fill_(10.0 if active else 0.0)
             model.joint_limit_ke.fill_(10.0 if active else 0.0)
             model.joint_limit_lower.fill_(-0.1)
@@ -68,7 +75,7 @@ class TestLiveDofGates(unittest.TestCase):
             model.joint_velocity_limit.fill_(1.0 if active else 1.0e6)
             drives.refresh_gates()
             limits.refresh_gates()
-            for kernel in (constraints.clear_kernel, constraints.build_kernel):
+            for kernel in kernels:
                 wp.launch(kernel, (1, 1), inputs=[ctx, payload], device="cpu")
             # A zero-gain drive row stays active with zero coefficients.
             self.assertEqual(drives.data.K.numpy()[0, 0] > 0.0, active)

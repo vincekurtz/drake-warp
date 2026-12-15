@@ -23,6 +23,7 @@ import warp as wp
 
 from drake_warp.constraints.base import Constraint, fold, make_payload_struct
 from drake_warp.math.scalar import ScalarInput
+from drake_warp.math.tape import recording
 
 wp.set_module_options({"enable_backward": False})
 
@@ -217,15 +218,19 @@ class DofConstraintSet:
         self.joint_internal_terms = _make_dof_terms(
             self.Payload, [c for c in self.diagonal if c.JOINT_INTERNAL]
         )
-        self.clear_kernel, self.build_kernel = (
+        (self.clear_kernel, self.build_kernel, self.clear_build_kernel) = (
             _make_dof_build_kernels(self.Payload, self.diagonal)
             if self.diagonal
-            else (None, None)
+            else (None, None, None)
         )
-        self.clique_clear_kernel, self.clique_build_kernel = (
+        (
+            self.clique_clear_kernel,
+            self.clique_build_kernel,
+            self.clique_clear_build_kernel,
+        ) = (
             _make_clique_build_kernels(self.Payload, entries)
             if self.clique
-            else (None, None)
+            else (None, None, None)
         )
         self.clique_build_dim = max((c.rows() for c in self.clique), default=0)
         self.clique_grad = _make_clique_grad(self.Payload, entries)
@@ -279,10 +284,11 @@ class DofConstraintSet:
         """Clear and rebuild every row for this step.
 
         Runs each constraint's host `build`, re-seats the payloads, then
-        launches the fused diagonal and clique clear and build kernels. The
-        launches are unconditional because they also clear rows inactive this
-        step. Clearing is a separate kernel without an adjoint, so a recorded
-        step replays only the build.
+        launches the diagonal and clique kernels. The launches are
+        unconditional because they also clear rows inactive this step. An
+        unrecorded step clears and builds in one fused launch. A recorded
+        step clears in a separate kernel without an adjoint, so backward
+        replays only the build.
 
         Args:
             ctx: This step's `DofBuildContext`.
@@ -290,14 +296,22 @@ class DofConstraintSet:
         for c in self.constraints:
             c.build(ctx)
         self._seat_payloads()
-        for kernels, rows in (
-            ((self.clear_kernel, self.build_kernel), self.layout.dof_per_env),
+        recorded = recording() is not None
+        for clear, build, fused, rows in (
             (
-                (self.clique_clear_kernel, self.clique_build_kernel),
+                self.clear_kernel,
+                self.build_kernel,
+                self.clear_build_kernel,
+                self.layout.dof_per_env,
+            ),
+            (
+                self.clique_clear_kernel,
+                self.clique_build_kernel,
+                self.clique_clear_build_kernel,
                 self.clique_build_dim,
             ),
         ):
-            for kernel in kernels:
+            for kernel in (clear, build) if recorded else (fused,):
                 if kernel is not None:
                     wp.launch(
                         kernel,
@@ -354,7 +368,11 @@ def _make_dof_build_kernels(Payload, constraints):
 
     Each kernel runs one thread per (env, DOF). The first clears every
     constraint's row. The second builds them unless the DOF is kinematic. A
-    kinematic DOF's velocity is prescribed, so its rows stay inactive.
+    kinematic DOF's velocity is prescribed, so its rows stay inactive. The
+    third fuses both for unrecorded steps.
+
+    Returns:
+        The clear, build, and fused clear-and-build kernels.
     """
 
     @wp.func
@@ -377,7 +395,15 @@ def _make_dof_build_kernels(Payload, constraints):
             return
         build(ctx, cs, env, i)
 
-    return clear_dof_rows, build_dof_rows
+    @wp.kernel(module="unique", enable_backward=False)
+    def clear_build_dof_rows(ctx: DofBuildContext, cs: Payload):
+        env, i = wp.tid()
+        clear(ctx, cs, env, i)
+        if ctx.dof_kinematic[env * ctx.dof_per_env + i] != 0:
+            return
+        build(ctx, cs, env, i)
+
+    return clear_dof_rows, build_dof_rows, clear_build_dof_rows
 
 
 # -- Clique constraints: the generated paths ---------------------------------
@@ -715,7 +741,11 @@ def _make_clique_build_kernels(Payload, entries):
     """Build the kernels that clear and build every clique row.
 
     Each kernel runs one thread per (env, k), with k up to the largest row
-    count; each constraint ignores k past its own rows.
+    count; each constraint ignores k past its own rows. The third kernel
+    fuses the first two for unrecorded steps.
+
+    Returns:
+        The clear, build, and fused clear-and-build kernels.
     """
 
     @wp.func
@@ -736,7 +766,13 @@ def _make_clique_build_kernels(Payload, entries):
         env, k = wp.tid()
         build(ctx, cs, env, k)
 
-    return clear_clique_rows, build_clique_rows
+    @wp.kernel(module="unique", enable_backward=False)
+    def clear_build_clique_rows(ctx: DofBuildContext, cs: Payload):
+        env, k = wp.tid()
+        clear(ctx, cs, env, k)
+        build(ctx, cs, env, k)
+
+    return clear_clique_rows, build_clique_rows, clear_build_clique_rows
 
 
 __all__ = ["DofBuildContext", "DofConstraint", "DofConstraintSet"]
