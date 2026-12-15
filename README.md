@@ -85,6 +85,38 @@ solver, for instance:
 uv run --extra examples python examples/newton_example_shim.py robot_anymal_d
 ```
 
+### Trajectory optimization and system identification
+
+Two examples use the same [24-step impact simulation](examples/trajopt/impact.py).
+An orange striker hits a blue ball in zero gravity. Both examples record
+hydroelastic collision and the implicit solve on one Warp tape and pass
+the loss and gradient to SciPy’s L-BFGS-B optimizer. On CUDA devices with
+memory pools, they capture the forward and backward passes for graph replay.
+
+- [Trajectory optimization](examples/trajopt/trajectory.py) chooses four
+  12 ms pushes on the striker, each bounded to ±20 N per axis. The goal
+  is to move the blue ball 45 mm forward and 10 mm up in 96 ms.
+- [System identification](examples/trajopt/system_id.py) applies a known
+  8 N push and records both body positions with 0.1 mm Gaussian noise.
+  It estimates the striker’s mass and the vertical offset of the blue
+  ball’s collision shell from its center of mass. The offset affects the
+  observations only through contact geometry.
+
+Run from the repository root. The viewer draws the simulated paths in
+white and the target or observations in green, projected in front of the
+balls.
+
+```sh
+uv run --extra examples python -m examples.trajopt.trajectory
+uv run --extra examples python -m examples.trajopt.system_id
+```
+
+Append `--viewer null --num-frames 80 --test` to run headlessly, compare
+each parameter type against central differences with fresh collisions,
+and check the final estimates or target error. Use `--iterations` to
+change the optimization budget (default 15). See
+[Differentiating a rollout](#differentiating-a-rollout) for the tape setup.
+
 ## Simulation Example
 
 This is a simple example that drops a sphere onto a ground plane. See the
