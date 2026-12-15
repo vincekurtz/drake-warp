@@ -121,8 +121,10 @@ Each run reports mean displacement, minimum trunk height, and synchronized
 frame time after one warmup frame. Timing includes batched ONNX inference
 on the simulation device, servo updates, and physics.
 Use `--substeps` to change the number of physics steps per 20 ms policy period.
-The default four steps give h = 5 ms. The seeded 3–6 step command delay
-is measured in physics steps, so changing h also changes the physical delay.
+The default four steps give h = 5 ms. All modes use `--delay` in seconds,
+defaulting to 0.020 s. This is exactly one policy frame at any substep
+count. Other delays round up to the next physics step. The first target
+is held while history fills. Use `--delay 0` to bypass the delay.
 
 - `implicit` uses DrakeWarp's BAM drive. The voltage-dependent position
   gain and back-EMF damping enter the solve with the current-based torque
@@ -140,6 +142,59 @@ All modes use a nominal 7.4 V supply with load-dependent sag and the walking
 model's foot contacts. The implicit model uses a linear voltage law and
 DrakeWarp's predicted motor effort for friction. The comparison includes
 these modeling differences as well as the integration scheme.
+
+### BAM motor stability
+
+[The stability sweep](examples/bam_stability.py) isolates the motor on
+a hinge with no gravity torque, friction, or saturation. Run it with an
+instantaneous motor and then a 1 ms motor response time.
+
+```sh
+uv run --extra examples examples/bam_stability.py --test
+uv run --extra examples examples/bam_stability.py --test \
+    --time-constant-ms 1 --output output/bam/lag
+```
+
+Both modes model J v̇ = z and T ż = −kp q − kd v − z. With T = 0, z is
+the instantaneous PD effort. Explicit mode applies the input effort and
+uses forward Euler for any motor state. Implicit mode uses DrakeWarp's
+BAM drive. Both integrate position with the solved velocity.
+
+The example measures the linear update matrix by stepping a batch of basis
+states. In `stability.png`, a spectral radius below one means perturbations
+decay and above one means they grow. `stability.csv` also gives angle RMSE
+for stable runs against a float64 matrix exponential, starting at 0.1 rad
+from rest. `--test` checks each matrix against the discrete equations.
+Use `--stiffness` [N·m/rad], `--inertia` [kg·m²], and `--dt-ms` for custom
+sweeps. The inertia includes the reflected rotor inertia.
+
+### Tracking a physical Dynamixel XL330
+
+[The pendulum example](examples/bam_pendulum.py) downloads the
+[raw XL330 recordings linked by BAM](https://bam.readthedocs.io/en/latest/usage/actuators.html)
+and the [M6 fit](https://github.com/Rhoban/bam/blob/a3d02daa3d97c0af5736bc9f47b3209537db7141/bam/params/xl330/m6.json).
+The test bench has a 40 g tip mass and a 16.36 g, 17 cm arm. These are
+identification data, so the comparison measures agreement with the recorded
+rig and does not establish accuracy on unseen hardware.
+
+```sh
+uv run --extra examples examples/bam_pendulum.py
+uv run --extra examples examples/bam_pendulum.py \
+    --trajectory sin_sin --mode both --dt-ms 5 10 20 40
+```
+
+Each rollout starts from the first encoder position and speed. It replays
+the logged position goals with the fitted 10.22 ms transport delay.
+The fit specifies an algebraic voltage motor (T = 0). Both modes solve M6
+gearbox friction implicitly. Explicit mode evaluates the motor at the
+input state. Implicit mode freezes the PWM saturation branch at the input
+and solves the corresponding affine motor law with the next velocity.
+The predicted angles are interpolated to the original encoder timestamps
+for plotting and error measurement.
+
+Use `--mode implicit` or `--mode explicit` to run one method. Both BAM
+examples default to CPU and write PNG and CSV files under `output/bam/`.
+Use `--device cuda:0` or `--output DIR` to override these defaults.
 
 ## Simulation Example
 

@@ -11,10 +11,10 @@ XL330 controller with Newton's SolverMuJoCo. Device timing includes batched
 ONNX inference, delayed servo updates, and physics.
 """
 
-import hashlib
+import math
 import tempfile
-import urllib.request
 import xml.etree.ElementTree as ET
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -23,6 +23,7 @@ import newton.examples
 import numpy as np
 import onnx
 import warp as wp
+from asset_cache import fetch
 from frame_timer import FrameTimer
 from newton.solvers import SolverMuJoCo
 from warp_nn.runtime import OnnxRuntime
@@ -99,28 +100,15 @@ KMQ = 0.009972471242139415
 KEQ = 0.004902565732332559
 
 
-def _fetch(url, path, digest=None):
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(url, timeout=60) as response:
-            data = response.read()
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-            tmp.write(data)
-        Path(tmp.name).replace(path)
-    if digest and hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-        raise ValueError(f"Checksum mismatch for {path}")
-    return path
-
-
 def _robot(folder, implicit):
-    xml = _fetch(
+    xml = fetch(
         MODEL_URL + "robot_walk.xml", folder / "robot_walk.xml", MODEL_SHA
     )
     root = ET.parse(xml).getroot()
 
     def mesh(node):
         name = "assets/" + node.attrib["file"]
-        _fetch(MODEL_URL + name, folder / name)
+        fetch(MODEL_URL + name, folder / name)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         list(pool.map(mesh, root.findall("asset/mesh")))
@@ -254,9 +242,9 @@ def _act(
 def _load_policy(folder, observations, wander):
     """Allow one inference call for all worlds in the batch."""
     if wander:
-        path = _fetch(WALK_URL, folder / "alpha_walking.onnx", WALK_SHA)
+        path = fetch(WALK_URL, folder / "alpha_walking.onnx", WALK_SHA)
     else:
-        path = _fetch(POLICY_URL, folder / "policy.onnx", POLICY_SHA)
+        path = fetch(POLICY_URL, folder / "policy.onnx", POLICY_SHA)
     model = onnx.load(path)
     for value in (*model.graph.input, *model.graph.output):
         value.type.tensor_type.shape.dim[0].dim_param = "batch"
@@ -281,6 +269,7 @@ def _supply(motor: wp.array[float], voltage: wp.array[float]):
 @wp.kernel
 def _servos(
     implicit: int,
+    lag: int,
     voltage: wp.array[float],
     command: wp.array2d[float],
     history: wp.array3d[float],
@@ -303,14 +292,16 @@ def _servos(
     w, i = wp.tid()
     j = w * 20 + 6 + i
     k = w * 21 + 7 + i
-    step = count[w, i]
-    rng = wp.rand_init(w * 14 + i, step)
-    lag = wp.randi(rng, 3, 7)
     goal = command[w, i]
-    if step > 0:
-        goal = history[w, i, wp.max(0, step - lag) % 6]
-    history[w, i, step % 6] = command[w, i]
-    count[w, i] = step + 1
+    if lag > 0:
+        # The oldest slot is also the next write. Hold the first command
+        # until a complete delay interval has elapsed.
+        step = count[w, i]
+        slot = step % lag
+        if step > 0:
+            goal = history[w, i, wp.max(0, step - lag) % lag]
+        history[w, i, slot] = command[w, i]
+        count[w, i] = step + 1
     vin = voltage[w]
     if implicit != 0:
         target[k] = goal
@@ -385,6 +376,12 @@ class Example:
         self.max_displacement = 0.0
         self.substeps = args.substeps
         self.dt = 0.02 / self.substeps
+        if not math.isfinite(args.delay) or args.delay < 0:
+            raise ValueError("delay must be finite and nonnegative [s]")
+        # Sample the delayed, zero-order-held policy at physics step starts.
+        self.lag = math.ceil(args.delay / 0.02 * self.substeps)
+        self.test_commands = deque(maxlen=1 + self.lag // self.substeps)
+
         self.timer = FrameTimer(args, 0.02, self.substeps, n)
         folder = args.cache
         self.home = wp.array(HOME, dtype=float)
@@ -413,7 +410,7 @@ class Example:
         self.state, self.out = m.state(), m.state()
         newton.eval_fk(m, self.state.joint_q, self.state.joint_qd, self.state)
         self.command = wp.zeros((n, 14), dtype=float)
-        self.history = wp.zeros((n, 14, 6), dtype=float)
+        self.history = wp.zeros((n, 14, max(1, self.lag)), dtype=float)
         self.count = wp.zeros((n, 14), dtype=int)
         self.voltage = wp.zeros(n, dtype=float)
         self.motor = wp.zeros_like(m.joint_qd)
@@ -527,6 +524,7 @@ class Example:
                 (self.worlds, 14),
                 inputs=[
                     int(self.mode == "implicit"),
+                    self.lag,
                     self.voltage,
                     self.command,
                     self.history,
@@ -594,7 +592,14 @@ class Example:
         self.viewer.end_frame()
 
     def test_post_step(self):
-        """Walkers may return to their origin before the final frame."""
+        """Check the delayed drive target and record walker displacement."""
+        if self.mode == "implicit":
+            # At the last substep only complete policy frames of lag
+            # remain. The first command fills any missing history.
+            self.test_commands.append(self.command.numpy().copy())
+            target = self.control.joint_target_q.numpy().reshape(-1, 21)
+            np.testing.assert_array_equal(target[:, 7:], self.test_commands[0])
+        # Walkers may return to their origin before the final frame.
         if self.wander:
             q = self.state.joint_q.numpy().reshape(-1, 21)
             self.max_displacement = max(
@@ -654,6 +659,12 @@ class Example:
             type=int,
             default=4,
             help="Physics steps per 20 ms policy frame",
+        )
+        parser.add_argument(
+            "--delay",
+            type=float,
+            default=0.02,
+            help="Delay [s], rounded up to a physics step (default 0.02)",
         )
         parser.add_argument(
             "--time-constant",
