@@ -2,10 +2,10 @@ DrakeWarp is a Warp rigid-body solver for Newton models, targeting CUDA and
 also running on CPU. Each step solves a
 convex problem for the next-step generalized velocity, using ICF contact, then
 integrates positions. The README's "Solver Details" section states the
-formulation. The public API is `SolverDrake`, `DrakeParams`, and
-`SolveStatus`, exported from `drake_warp`. Their docstrings are the user-facing
-contract for inputs, reset, notifications, graph capture, and result
-lifetimes. Keep them accurate when behavior changes.
+formulation. The public API is `SolverDrake`, `DrakeParams`, `SolveStatus`,
+and `GradientStatus`, exported from `drake_warp`. Their docstrings are the
+user-facing contract for inputs, reset, notifications, graph capture, and
+result lifetimes. Keep them accurate when behavior changes.
 
 ## Commands
 
@@ -57,6 +57,8 @@ Imports are absolute, rooted at `drake_warp`, and flow in one direction:
   (`kernels.py`), and `HydroelasticPipeline` (`pipeline.py`), which writes
   a `newton.Contacts` buffer that `constraints/contact/` consumes. It
   depends on `constraints/contact/patches` only for filter-pair parsing.
+  On a tape, `adjoint.py` differentiates the emitted polygons at fixed
+  topology with respect to body poses and shape transforms.
 - `solver.py` coordinates the stages; `params.py` holds `DrakeParams`.
 
 A constraint supplies its cost, impulse, and curvature. It does not own
@@ -213,9 +215,11 @@ invariants.
 - Explicit numeric constructors such as `wp.float32(0.0)` declare mutable
   kernel accumulators. Ruff UP018 is disabled so they are not removed.
 - Every kernel module sets `wp.set_module_options({"enable_backward": False})`.
-  Reverse-mode differentiation is unsupported.
-- Device float arrays are float32. Host validation precision is separate and
-  does not imply a second solver precision.
+  Enable backward explicitly for kernels recorded by the implicit adjoint.
+  Preserve the per-step snapshots and test repeated backward and replay.
+- Physical arrays use float32. Adjoint refinement uses float64. Host
+  validation precision is separate and does not imply a second solver
+  precision.
 
 ## Topology, lifecycle, and supported models
 
@@ -404,11 +408,12 @@ and [the ICF paper, v3](https://arxiv.org/abs/2312.03908v3). Changes to the foll
 - Joint dry friction follows Drake SAP's `SapJointFrictionConstraint`
   (RobotLocomotion/drake#24920): a Huber law with `R = sigma/A_ii`. This
   solver also applies it per D6 axis.
-- The returned Hessian is the last one assembled, not the Hessian at the
-  final velocity. `hessian_iteration` identifies its iterate (-1 means none).
+- The returned Hessian is the last one assembled. A recorded step with
+  default settings assembles it at the accepted velocity.
+  `hessian_iteration` identifies its iterate (-1 means none).
 - Dense batched float32 Cholesky with Jacobi scaling and a diagonal shift.
-  Fixed-step semi-implicit Euler. Forward simulation only; no CENIC error
-  control.
+  Fixed-step semi-implicit Euler without CENIC error control. The implicit
+  adjoint differentiates the stationarity residual at the accepted velocity.
 - Contact materials are stored per contact, not per patch. The mixing rules
   follow Drake's compliant-contact rules (`constraints/contact/material.py`).
   Newton's `shape_material_kd` is not Hunt–Crossley dissipation.

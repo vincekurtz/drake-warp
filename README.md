@@ -115,9 +115,9 @@ for _ in range(240):
     state_in, state_out = state_out, state_in
 ```
 
-The public API is `SolverDrake`, `DrakeParams`, and `SolveStatus`. Their
-docstrings are the reference for inputs, reset, model-change notifications,
-graph capture, and result lifetimes.
+The solver API includes `SolverDrake`, `DrakeParams`, `SolveStatus` and
+`GradientStatus`. Their docstrings cover inputs, reset, model-change
+notifications, graph capture and result lifetimes.
 
 ## Model details
 
@@ -188,6 +188,75 @@ records every polygon for display; see `examples/hydroelastic_primitives.py`,
 `examples/panda_pick_place_hydroelastic.py`, and
 `examples/benchmark_hydroelastic.py` for a timing comparison against
 Newton's SDF hydroelastic contacts.
+
+### Differentiating a rollout
+
+Record forward kinematics, collision and the step on the same Warp tape.
+For a hydroelastic model, allocate one state per time sample and one contact
+buffer per step. This example differentiates the final vertical velocity of
+body 0 with respect to the initial joint coordinates.
+
+```python
+import newton
+import warp as wp
+from drake_warp import DrakeParams, HydroelasticPipeline, SolverDrake
+
+hydro = HydroelasticPipeline(model)
+solver = SolverDrake(
+    model, config=DrakeParams(max_rigid_contacts=hydro.max_contacts_per_world)
+)
+states = [model.state(requires_grad=True) for _ in range(4)]
+buffers = [hydro.contacts(requires_grad=True) for _ in states[1:]]
+status = []
+with wp.Tape() as tape:
+    x = states[0]
+    newton.eval_fk(model, x.joint_q, x.joint_qd, x)
+    for i, contacts in enumerate(buffers):
+        hydro.collide(states[i], contacts)
+        solver.step(states[i], states[i + 1], None, contacts, 0.002)
+        status.append(solver.last_gradient_status)
+
+v = states[-1].body_qd
+seed = wp.zeros_like(v, requires_grad=False)
+seed[:1].fill_(wp.spatial_vector(0.0, 0.0, 1.0, 0.0, 0.0, 0.0))
+tape.backward(grads={v: seed})
+if any((s.numpy() < 0).any() for s in status):
+    raise RuntimeError("Invalid step gradient")
+dq = states[0].joint_q.grad
+```
+
+Set `requires_grad=True` on the controls, model fields or observables of
+interest. `SolverDrake.differentiable_inputs` lists the supported step
+inputs by owner. A physical scalar such as `dt` can receive gradients as a
+one-element float32 Warp array on the model device. Keep the recorded
+states, contact buffers and shape transforms unchanged through backward.
+Call `tape.zero()` before differentiating the same rollout again.
+
+**Velocity solve.** For inputs x and accepted velocity v, write
+F(v, x) = ∇ℓ(v). The implicit function theorem gives the contribution
+−(∂F/∂x)ᵀ λ to the input gradient, where H λ = ∂L/∂v. The tape differentiates
+the residual, integration and requested outputs. It skips the Newton and
+line-search iterations. By default a recorded step factors the shifted,
+scaled Hessian at v for one backward solve. For stiff problems,
+`DrakeParams(require_stationarity=True)` checks the scaled gradient down to
+the float32 floor and refines the adjoint against the unshifted Hessian.
+Each recorded step has a `GradientStatus` per world. Negative values flag
+invalid derivatives, including failed forward solves.
+
+**Moving contact.** Backward replays just the tetrahedron pairs that emitted
+contacts. It differentiates [Drake’s pressure equilibrium plane](https://github.com/RobotLocomotion/drake/blob/e846fe231602e2702b17a519d347f439f7253773/geometry/proximity/field_intersection.cc)
+and integrates edge motion to recover changes in area and centroid.
+Witness points, normals and stiffness all contribute to gradients of body
+and shape poses. For two spheres sliding vertically past each other, the
+changing distribution of pressure across faces rotates the resultant force
+even when each individual face normal stays fixed.
+See the [finite-difference tests](tests/test_hydroelastic_gradients.py).
+
+These derivatives are local to the active pairs and polygon topology.
+Contact creation, clipping transitions and changes of constraint branch can
+be nonsmooth. The hydroelastic meshes, pressure fields, material mixing and
+visualization buffers are fixed. An external collision engine must provide
+its own derivatives for gradients through its contact generation.
 
 ## Model attributes
 
@@ -296,14 +365,14 @@ compensation.
 - A failed solve does not raise. Check `solver.last_solve_result.ls_status`
   against `SolveStatus`. Result arrays borrow solver storage and are
   overwritten by the next step or graph replay.
-- The whole step is graph-capturable. The time step used during capture is
-  baked into the graph, and notifications that need a host-side refresh
-  raise inside a capture.
+- The whole step is graph-capturable. A host time step is constant during
+  replay. An array time step is read on each replay. Notifications that need
+  a host-side refresh raise inside a capture.
 
 **Numerics**
 
-- Device arrays are float32 throughout. Reverse-mode differentiation is not
-  supported; a state with `requires_grad` is rejected.
+- Physical state and solver arrays use float32. The implicit adjoint uses
+  float64 for residual accumulation and refinement.
 - Each world's Hessian is dense, so cost per Newton iteration grows with the
   cube of the degrees of freedom in one world. Hundreds of DOFs per world is
   the practical range.
