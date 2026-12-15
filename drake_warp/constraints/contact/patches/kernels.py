@@ -30,6 +30,7 @@ from drake_warp.constraints.contact.material import (
     shape_value_or_default,
 )
 from drake_warp.constraints.pairs import BodyPairSlots
+from drake_warp.math.scalar import ScalarInput, scalar_value
 
 wp.set_module_options({"enable_backward": False})
 
@@ -465,7 +466,7 @@ def make_drake_scatter_pairs_kernel():
     cpoint = wp.vec3
     cscalar = wp.float32
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=True)
     def scatter_pairs(
         active_count: int,
         bodies_per_env: int,
@@ -495,10 +496,10 @@ def make_drake_scatter_pairs_kernel():
         shape_material_ke: wp.array[wp.float32],
         shape_dissipation: wp.array[wp.float32],
         shape_mu_dynamic: wp.array[wp.float32],
-        mu_dynamic_ratio: wp.float32,
-        fallback_mu: float,
-        contact_stiffness: wp.float32,
-        contact_dissipation: wp.float32,
+        mu_dynamic_ratio: ScalarInput,
+        fallback_mu: ScalarInput,
+        contact_stiffness: ScalarInput,
+        contact_dissipation: ScalarInput,
         pair_patch: wp.array2d[int],
         pair_p_BcmC_W: wp.array2d[wp.vec3],
         pair_nhat_AB_W: wp.array2d[wp.vec3],
@@ -604,13 +605,13 @@ def make_drake_scatter_pairs_kernel():
         # mixing) overrides the global one. Other contacts use the global or
         # opt-in point-contact material.
         k_comb = wp.float32(rigid_contact_stiffness[tid])
-        d = contact_dissipation
+        d = scalar_value(contact_dissipation)
         if k_comb > wp.float32(0.0):
             d_face = wp.float32(rigid_contact_dissipation[tid])
             if d_face >= wp.float32(0.0):
                 d = d_face
         if k_comb <= wp.float32(0.0):
-            k_comb = contact_stiffness
+            k_comb = scalar_value(contact_stiffness)
             if shape_material_ke.shape[0] > 0 and sh0 >= 0 and sh1 >= 0:
                 k0 = shape_material_ke[sh0]
                 k1 = shape_material_ke[sh1]
@@ -635,10 +636,12 @@ def make_drake_scatter_pairs_kernel():
             shape_mu_dynamic,
             sh0,
             sh1,
-            fallback_mu,
-            mu_dynamic_ratio,
+            scalar_value(fallback_mu),
+            scalar_value(mu_dynamic_ratio),
         )
-        mu = contact_mu_pair(shape_material_mu, sh0, sh1, fallback_mu)
+        mu = contact_mu_pair(
+            shape_material_mu, sh0, sh1, scalar_value(fallback_mu)
+        )
 
         # The collision normal points from body0 into body1 (phi0 = dot(x1 - x0,
         # n)); DrakeWarp needs it from A into B. Roles are a property of the
@@ -664,9 +667,9 @@ def make_drake_scatter_pairs_kernel():
     return scatter_pairs
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def drake_finalize_patches(
-    sigma: wp.float32,
+    sigma: ScalarInput,
     pairs: BodyPairSlots,
     patch_pair_count_eff: wp.array2d[int],
     body_q: wp.array[wp.transform],
@@ -705,7 +708,7 @@ def drake_finalize_patches(
             w += wp.float32(2.65) / wp.max(body_mass[bA], wp.float32(1.0e-12))
 
     pairs.p_AcmBcm_W[env, p] = p_AB
-    patch_Rt[env, p] = sigma * w
+    patch_Rt[env, p] = scalar_value(sigma) * w
 
 
 @wp.func
@@ -730,9 +733,9 @@ def _stribeck_coefficient(
     return (mu_s - mu_d) * weight + mu_d
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def drake_finalize_pairs(
-    stiction_tolerance: wp.float32,
+    stiction_tolerance: ScalarInput,
     pairs: BodyPairSlots,
     env_pair_total: wp.array[int],
     pair_patch: wp.array2d[int],
@@ -789,5 +792,7 @@ def drake_finalize_pairs(
     vt_vec = v_AcBc - vn0 * n
     vt0 = wp.length(vt_vec)
     pair_mu_net[env, slot] = _stribeck_coefficient(
-        vt0 / stiction_tolerance, pair_mu[env, slot], pair_mu_dynamic[env, slot]
+        vt0 / scalar_value(stiction_tolerance),
+        pair_mu[env, slot],
+        pair_mu_dynamic[env, slot],
     )

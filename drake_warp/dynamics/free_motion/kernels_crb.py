@@ -28,7 +28,7 @@ from drake_warp.math.spatial import inertia_com_world, shift_velocity
 wp.set_module_options({"enable_backward": False})
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def crb_body_composite_init(
     articulation_joint_start: wp.array[int],
     articulation_joint_count: wp.array[int],
@@ -107,7 +107,7 @@ def crb_body_composite_init(
         dof_S_ref[dof] = shift_velocity(joint_S_s[dof], p_BcmRef)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def crb_accumulate(
     subtree_start: wp.array[int],
     subtree_joint: wp.array[int],
@@ -147,7 +147,7 @@ def crb_accumulate(
     crb_inertia[joint] = inertia
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def crb_assemble_mass_matrix(
     articulation_dof_start: wp.array[wp.int32],
     articulation_j_cols: wp.array[wp.int32],

@@ -10,6 +10,8 @@ and `patches/__init__.py` for N_p and N_c.
 
 import warp as wp
 
+from drake_warp.math.scalar import ScalarInput
+
 wp.set_module_options({"enable_backward": False})
 
 
@@ -23,7 +25,7 @@ class ContactData:
     bodies_per_env: int
 
     # Stiction tolerance v_s [m/s].
-    stiction_tolerance: wp.float32
+    stiction_tolerance: ScalarInput
 
     # --- Per-slot, shape [E, S] ---
     # Index of the patch's first contact in the [E, N_c] arrays.

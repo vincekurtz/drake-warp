@@ -21,6 +21,7 @@ import warp as wp
 
 from drake_warp.constraints.base import BodyPairConstraint
 from drake_warp.intake.tree import loop_closure_joints
+from drake_warp.math.scalar import scalar_input
 from drake_warp.params import DrakeParams
 
 wp.set_module_options({"enable_backward": False})
@@ -233,8 +234,8 @@ class HolonomicConstraint(BodyPairConstraint):
         return [
             self.data,
             self.slots,
-            float(ctx.dt),
-            float(self.config.beta),
+            scalar_input(ctx.dt),
+            scalar_input(self.config.beta),
             self.model.joint_X_p,
             self.model.joint_X_c,
             self.free_motion.body_q,

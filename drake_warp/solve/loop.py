@@ -8,10 +8,13 @@ captured in a graph; outside capture, Warp runs it as a host loop. See
 """
 
 from dataclasses import dataclass
+from functools import cached_property
+from weakref import WeakValueDictionary, ref
 
 import warp as wp
 from newton import JointTargetMode
 
+from drake_warp._warp_internal import use_tape
 from drake_warp.constraints.dof.base import DofBuildContext, DofConstraintSet
 from drake_warp.constraints.dof.couplers import MimicCoupler
 from drake_warp.constraints.dof.drives import JointDrive
@@ -26,7 +29,10 @@ from drake_warp.intake.support import check_supported_constraints
 from drake_warp.intake.tendons import tendon_index_maps
 from drake_warp.math.arrays import copy_f32, copy_f32_where
 from drake_warp.math.blocked_cholesky import BlockCholeskySolverBatched
+from drake_warp.math.scalar import scalar_input
+from drake_warp.math.tape import recording
 from drake_warp.params import DrakeParams
+from drake_warp.solve.adjoint import AdjointWorkspace, make_adjoint_operators
 from drake_warp.solve.assembly import make_assemble_gradient_terms
 from drake_warp.solve.buffers import SolveBuffersMixin
 from drake_warp.solve.kernel_table import make_drake_kernel_table
@@ -53,8 +59,9 @@ class DrakeSolveResult:
     #: [N·s or N·m·s].
     r_env: wp.array
     #: Last assembled H, [E, N, N] [kg, kg·m, or kg·m²], evaluated at the
-    #: iterate `hessian_iteration` (before that iteration's step), not at the
-    #: final v. Unspecified where `hessian_iteration` is -1.
+    #: iterate `hessian_iteration`. That is the final v on a recorded step
+    #: without `require_stationarity`; otherwise it is the iterate before the
+    #: last step. Unspecified where `hessian_iteration` is -1.
     hessian: wp.array
     #: int [E]: zero-based index of the iterate at which `hessian` was
     #: assembled (the initial guess is 0); -1 if none was assembled.
@@ -124,6 +131,10 @@ class DrakeConvexSolve(SolveBuffersMixin):
         self.free_motion = dynamics.free_motion
         layout = dynamics.layout
         self.device = layout.device
+        self._adjoint_workspaces = WeakValueDictionary()
+        # Bytes of small snapshots the largest recorded step has retained;
+        # sizes each new step's snapshot arena.
+        self.snapshot_capacity = 0
         self.num_envs = layout.num_envs
         self.dof_per_env = layout.dof_per_env
         self.dof_count = layout.dof_count
@@ -243,6 +254,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
             Views of the solver buffers, valid until the next solve.
         """
         E, N = self.num_envs, self.dof_per_env
+        dt = scalar_input(dt)
         p = self.config
         tolerance = p.newton_tolerance
         max_iterations = p.newton_max_iterations
@@ -271,7 +283,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
             joint_target_q,
             joint_target_vel,
             joint_act,
-            float(dt),
+            dt,
             targets_present=state is not None,
             tendon_target_pos=tendon_target_pos,
             tendon_target_vel=tendon_target_vel,
@@ -294,15 +306,22 @@ class DrakeConvexSolve(SolveBuffersMixin):
             device=self.device,
         )
 
-        self._newton_loop_capture(
-            dyn=dyn,
-            dt=float(dt),
-            tolerance=float(tolerance),
-            max_iterations=int(max_iterations),
-            alpha_max=float(alpha_max),
-            ls_tolerance=float(ls_tolerance),
-            max_ls_iterations=int(max_ls_iterations),
-        )
+        trace = recording()
+        with use_tape(None):
+            self._newton_loop_capture(
+                dyn=dyn,
+                dt=dt,
+                tolerance=float(tolerance),
+                max_iterations=int(max_iterations),
+                alpha_max=float(alpha_max),
+                ls_tolerance=float(ls_tolerance),
+                max_ls_iterations=int(max_ls_iterations),
+            )
+            if trace is not None and not p.require_stationarity:
+                self._factor_at_solution(dyn)
+
+        if trace is not None:
+            trace.record_solution(self, dyn, dt)
 
         return DrakeSolveResult(
             v_env=self.v_env,
@@ -332,6 +351,29 @@ class DrakeConvexSolve(SolveBuffersMixin):
         """
         self.constraints.refresh_gates()
 
+    def adjoint_workspace(self, tape, slots):
+        # Each tape executes its callbacks in reverse order on the current
+        # stream. Independent tapes own separate workspaces. The last
+        # recorded step releases the workspace when the tape is reset.
+        stream = (
+            wp.get_stream(self.device).cuda_stream
+            if self.device.is_cuda
+            else None
+        )
+        key = (ref(tape), stream, slots)
+        work = self._adjoint_workspaces.get(key)
+        if work is None:
+            work = AdjointWorkspace(self, slots)
+            self._adjoint_workspaces[key] = work
+        return work
+
+    @cached_property
+    def adjoint_operators(self):
+        return make_adjoint_operators(
+            self.constraints.CliquePayload,
+            self.constraints.clique_hessian_entry,
+        )
+
     def _launch_body_velocities(
         self, dyn, v_flat, V_out, active, *, with_prescribed: bool
     ) -> None:
@@ -357,20 +399,54 @@ class DrakeConvexSolve(SolveBuffersMixin):
             device=self.device,
         )
 
-    def _advance_body_velocities(self, active) -> None:
-        """Update V_WBcm_W ← V_WBcm_W + α J_B Δv after a committed step."""
-        wp.launch(
-            self.k.advance_body_velocities,
-            dim=self.body_count,
-            inputs=[
-                active,
-                self.slots,
-                self.alpha,
-                self.delta_V_WBcm_W,
-            ],
-            outputs=[self.V_WBcm_W],
-            device=self.device,
+    def _eval_stationarity(self, dyn, dt, active):
+        """Evaluate the constraint terms and stationarity residual at v.
+
+        Body velocities are recomputed as J v, never accumulated from
+        committed steps, so ∇ℓ is a function of v alone: the convergence test
+        and the residual that backward re-evaluates at the accepted v agree
+        exactly. Accumulating α J Δv instead lets float32 rounding drift from
+        J v, and stiff friction curvature can turn that drift into a change
+        in ‖D ∇ℓ‖ larger than θ.
+        """
+        self._launch_body_velocities(
+            dyn, self.v_flat, self.V_WBcm_W, active, with_prescribed=True
         )
+        self.body_pairs.evaluate(self.pair_pools, active, dt)
+        self._assemble_stationarity(dyn, dt, active)
+
+    def _assemble_stationarity(self, dyn, dt, active, *, record_only=None):
+        inputs = [
+            active,
+            self.slots,
+            dyn,
+            self.dof_per_env,
+            scalar_input(dt),
+            self.pool["Gamma_BBcm_W"],
+            self.pool["minus_Gamma_AAcm_W"],
+            self.constraints.payload,
+            self.constraints.row_hessian,
+            self.v_env,
+            self.r_env,
+            self.constraint_impulse,
+            self.dof_impulse,
+            self.dof_hdiag,
+            self.grad,
+            self.momentum_terms,
+            self.dof_cost_terms,
+        ]
+        dim = (self.num_envs, self.dof_per_env)
+        if record_only is None:
+            wp.launch(
+                self._assemble_gradient_terms,
+                dim=dim,
+                inputs=inputs,
+                device=self.device,
+            )
+        else:
+            record_only.record_launch(
+                self._assemble_gradient_terms, dim, 0, inputs, [], self.device
+            )
 
     def _eval_state(
         self, dyn, dt: float, active, *, after_line_search: bool = False
@@ -379,40 +455,10 @@ class DrakeConvexSolve(SolveBuffersMixin):
 
         Computes body velocities, each body-pair slot's (ℓ_c, Γ, G_c), the
         DOF constraint terms, ∇ℓ, the costs, and ‖D⁻¹ α Δv‖².
-        After an accepted step, body velocities advance by α J_B Δv because
-        J_B is fixed during the solve.
+        `after_line_search` means v ← v + α Δv was just committed, so the
+        step norm is taken from α Δv.
         """
-        if after_line_search:
-            self._advance_body_velocities(active)
-        else:
-            self._launch_body_velocities(
-                dyn, self.v_flat, self.V_WBcm_W, active, with_prescribed=True
-            )
-        self.body_pairs.evaluate(self.pair_pools, active, dt)
-        wp.launch(
-            self._assemble_gradient_terms,
-            dim=(self.num_envs, self.dof_per_env),
-            inputs=[
-                active,
-                self.slots,
-                dyn,
-                self.dof_per_env,
-                float(dt),
-                self.pool["Gamma_BBcm_W"],
-                self.pool["minus_Gamma_AAcm_W"],
-                self.constraints.payload,
-                self.constraints.row_hessian,
-                self.v_env,
-                self.r_env,
-                self.constraint_impulse,
-                self.dof_impulse,
-                self.dof_hdiag,
-                self.grad,
-                self.momentum_terms,
-                self.dof_cost_terms,
-            ],
-            device=self.device,
-        )
+        self._eval_stationarity(dyn, dt, active)
         wp.launch_tiled(
             self._reduce_state_terms,
             dim=self.num_envs,
@@ -454,6 +500,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
                 self.dof_per_env,
                 int(max_iterations),
                 int(closing_an_iteration),
+                self.config.require_stationarity,
                 float(tolerance),
                 self.d_scale,
                 self.grad,
@@ -479,7 +526,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
 
     # -- Newton direction ------------------------------------------------------
 
-    def _solve_direction_tiled(self, dyn) -> None:
+    def _factor_tiled(self, dyn, active) -> None:
         """Assemble H, then factor and solve S H S + ε_H I, one tile per env.
 
         Produces the same outputs as the thread-per-entry path.
@@ -490,7 +537,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
             assemble,
             dim=E,
             inputs=[
-                self.newton_active,
+                active,
                 self.slots,
                 dyn,
                 self.dof_per_env,
@@ -512,7 +559,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
             factor_solve,
             dim=E,
             inputs=[
-                self.newton_active,
+                active,
                 self.hessian,
                 self.chol_scale,
                 self.chol_rhs.reshape((E, N)),
@@ -525,14 +572,14 @@ class DrakeConvexSolve(SolveBuffersMixin):
             device=self.device,
         )
 
-    def _assemble_packed_hessian(self, dyn, first_env, count):
+    def _assemble_packed_hessian(self, dyn, active, first_env, count):
         """Assemble H and the scaled system for one batch of environments."""
         wp.launch(
             self.k.pack_pair_hessian_products,
             dim=(count, self.num_slots, self.dof_per_env),
             inputs=[
                 first_env,
-                self.newton_active,
+                active,
                 self.slots,
                 dyn,
                 self.dof_per_env,
@@ -551,7 +598,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
             dim=(count, self.dof_per_env),
             inputs=[
                 first_env,
-                self.newton_active,
+                active,
                 self.slots.env_active_count,
                 self.dof_per_env,
                 dyn.dynamics_matrix_env,
@@ -569,7 +616,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
             dim=(count, self.dof_per_env, self.dof_per_env),
             inputs=[
                 first_env,
-                self.newton_active,
+                active,
                 self.slots,
                 dyn,
                 self.dof_per_env,
@@ -586,29 +633,29 @@ class DrakeConvexSolve(SolveBuffersMixin):
             device=self.device,
         )
 
-    def _solve_newton_direction(self, dyn) -> None:
-        """Compute Δv in every active environment, into `dv_env`.
+    def _factor_hessian(self, dyn, active) -> None:
+        """Assemble H and factor S H S + ε_H I in `active` environments.
 
-        Solves (S H S + ε_H I) y = -S ∇ℓ and sets Δv = S y, or the
-        diagonal fallback Δv = -S² ∇ℓ if that fails (see
-        `solve/__init__.py`). Uses the cooperative-tile path when the
-        environment fits one tile, else the thread-per-entry path with a
-        blocked Cholesky. Inactive environments are skipped on the device.
+        Writes `hessian`, `chol_scale`, the factor `block_solver.L`, the
+        scaled solution of (S H S + ε_H I) y = -S ∇ℓ into `chol_x`, and
+        `chol_usable`. Uses the cooperative-tile path when the environment
+        fits one tile, else the thread-per-entry path with a blocked
+        Cholesky. Inactive environments are skipped on the device.
         """
         if self._tiled_solve is not None:
-            self._solve_direction_tiled(dyn)
+            self._factor_tiled(dyn, active)
         else:
             batch = self.J_pack.shape[0]
             for first in range(0, self.num_envs, batch):
                 self._assemble_packed_hessian(
-                    dyn, first, min(batch, self.num_envs - first)
+                    dyn, active, first, min(batch, self.num_envs - first)
                 )
             self.block_solver.factorize_and_solve_masked(
                 self.chol_a,
                 self.chol_rhs,
                 self.chol_x,
                 self.dof_per_env,
-                self.newton_active,
+                active,
             )
             # The tiled factorization writes this itself; the blocked walk has
             # no per-env block, so it takes a separate launch.
@@ -616,7 +663,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
                 self._flag_usable_solution,
                 dim=self.num_envs,
                 inputs=[
-                    self.newton_active,
+                    active,
                     self.chol_x,
                     self.chol_rhs,
                     self.chol_scale,
@@ -625,6 +672,15 @@ class DrakeConvexSolve(SolveBuffersMixin):
                 ],
                 device=self.device,
             )
+
+    def _solve_newton_direction(self, dyn) -> None:
+        """Compute Δv in every active environment, into `dv_env`.
+
+        Solves (S H S + ε_H I) y = -S ∇ℓ and sets Δv = S y, or the
+        diagonal fallback Δv = -S² ∇ℓ if that fails (see
+        `solve/__init__.py`).
+        """
+        self._factor_hessian(dyn, self.newton_active)
         wp.launch(
             self._unpack_solution,
             dim=(self.num_envs, self.padded_dof),
@@ -700,7 +756,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
             inputs=[
                 self.dof_per_env,
                 self.slots,
-                float(dt),
+                dt,
                 float(alpha_max),
                 float(ls_tolerance),
                 int(max_ls_iterations),
@@ -788,7 +844,7 @@ class DrakeConvexSolve(SolveBuffersMixin):
             self.active_count,
             while_body=self._newton_body,
             dyn=dyn,
-            dt=float(dt),
+            dt=dt,
             tolerance=float(tolerance),
             max_iterations=int(max_iterations),
             alpha_max=float(alpha_max),
@@ -797,6 +853,17 @@ class DrakeConvexSolve(SolveBuffersMixin):
         )
 
     # -- Per-step inputs -------------------------------------------------------
+
+    def _factor_at_solution(self, dyn) -> None:
+        """Factor S H S + ε_H I at the accepted velocity in every environment.
+
+        For a recorded step without `require_stationarity`, whose backward
+        solves once with this factor. Each environment's last evaluation was
+        at its accepted v, so its curvature is current. `hessian_iteration`
+        becomes the Newton iteration count, the index of that iterate.
+        """
+        self._factor_hessian(dyn, self._ones_envs)
+        wp.copy(self.hessian_iteration, self.newton_iterations_env)
 
     def _seed_kinematic_velocities(self) -> None:
         """Set kinematic DOFs of the warm start to their input v_n.
@@ -840,9 +907,11 @@ class DrakeConvexSolve(SolveBuffersMixin):
 
         ctx = DofBuildContext()
         ctx.dof_per_env = int(self.dof_per_env)
-        ctx.dt = float(dt)
-        ctx.beta = float(self.config.beta)
-        ctx.joint_friction_sigma = float(self.config.joint_friction_sigma)
+        ctx.dt = dt
+        ctx.beta = scalar_input(self.config.beta)
+        ctx.joint_friction_sigma = scalar_input(
+            self.config.joint_friction_sigma
+        )
         ctx.mode_none = int(self._mode_none)
         ctx.targets_present = 1 if targets_present else 0
 

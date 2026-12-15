@@ -21,6 +21,9 @@ from __future__ import annotations
 import warp as wp
 from newton import JointType, Model, State
 
+from drake_warp.math.scalar import ScalarInput, scalar_input, scalar_value
+from drake_warp.math.tape import copy_array
+
 wp.set_module_options({"enable_backward": False})
 
 
@@ -49,7 +52,7 @@ def _quat_integrate_xyzw(q: wp.quat, w: wp.vec3, dt: wp.float32) -> wp.quat:
     return wp.quat(wp.float32(x), wp.float32(y), wp.float32(z), wp.float32(s))
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def _integrate_generalized_positions_semi_implicit(
     joint_type: wp.array[int],
     joint_child: wp.array[int],
@@ -61,7 +64,7 @@ def _integrate_generalized_positions_semi_implicit(
     dof_kinematic: wp.array[int],
     joint_q_in: wp.array[wp.float32],
     v: wp.array[wp.float32],
-    dt: float,
+    step_size: ScalarInput,
     joint_q_out: wp.array[wp.float32],
 ):
     """One thread per joint: write its q_{n+1} to `joint_q_out`.
@@ -73,7 +76,7 @@ def _integrate_generalized_positions_semi_implicit(
     qd_start = joint_qd_start[joint]
     axis_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
     jtype = joint_type[joint]
-    h = wp.float32(dt)
+    h = scalar_value(step_size)
 
     # A kinematic body's pose is written by the caller, so `joint_q` is copied
     # through rather than integrated. A joint's DOFs are all kinematic or none,
@@ -200,19 +203,19 @@ def integrate_positions(
             dof_kinematic,
             state_in.joint_q,
             v,
-            float(dt),
+            scalar_input(dt),
             state_out.joint_q,
         ],
         device=model.device,
     )
     if state_out.joint_qd is not v:
-        wp.copy(dest=state_out.joint_qd, src=v)
+        copy_array(state_out.joint_qd, v)
     if (
         int(model.body_count) > 0
         and getattr(state_in, "body_f", None) is not None
         and getattr(state_out, "body_f", None) is not None
     ):
-        wp.copy(dest=state_out.body_f, src=state_in.body_f)
+        copy_array(state_out.body_f, state_in.body_f)
 
 
 __all__ = ["integrate_positions"]

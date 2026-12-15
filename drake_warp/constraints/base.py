@@ -276,7 +276,7 @@ class BodyPairConstraintSet:
     def evaluate(self, pools, active, dt: float) -> None:
         """Write every member's ℓ_c, impulses and G_c at the iterate."""
         for c in self.constraints:
-            c.evaluate(pools, active, float(dt))
+            c.evaluate(pools, active, dt)
 
 
 def make_payload_struct(constraints, name="ConstraintPayload"):

@@ -25,6 +25,7 @@ from drake_warp.constraints.contact.law import (
     hc_impulse_and_derivative,
 )
 from drake_warp.constraints.pairs import BodyPairSlots
+from drake_warp.math.scalar import ScalarInput, scalar_value
 
 wp.set_module_options({"enable_backward": False})
 
@@ -32,12 +33,12 @@ wp.set_module_options({"enable_backward": False})
 # -- Patch quantities: cost, spatial impulse, patch Hessian -------------
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=True)
 def eval_patch_quantities(
     active: wp.array[int],
     pairs: BodyPairSlots,
     c: ContactData,
-    dt: wp.float32,
+    step_size: ScalarInput,
     V_WBcm_W: wp.array[wp.spatial_vector],
     slot_cost: wp.array2d[wp.float32],
     Gamma_BBcm_W: wp.array2d[wp.spatial_vector],
@@ -61,6 +62,7 @@ def eval_patch_quantities(
     """
     # Struct members aliased once; Warp indexes them like arrays, so nothing is
     # copied.
+    dt = scalar_value(step_size)
     bodies_per_env = c.bodies_per_env
     patch_pair_start = c.patch_pair_start
     patch_pair_count_eff = c.patch_pair_count_eff
@@ -72,7 +74,7 @@ def eval_patch_quantities(
     pair_fn0 = c.pair_fn0
     pair_dissipation = c.pair_dissipation
     pair_mu_net = c.pair_mu_net
-    stiction_tolerance = c.stiction_tolerance
+    stiction_tolerance = scalar_value(c.stiction_tolerance)
     # Env outer, patch slot inner: the pair arrays are [env, slot], so a
     # thread's inner loop walks them contiguously.
     env, p = wp.tid()
@@ -261,7 +263,7 @@ def pair_trial_terms(
     fe0 = pair_fe0[env, slot]
     n0 = pair_fn0[env, slot] * dt
 
-    vs = wp.max(c.stiction_tolerance, mu * patch_Rt[env, p] * n0)
+    vs = wp.max(scalar_value(c.stiction_tolerance), mu * patch_Rt[env, p] * n0)
     vn = wp.dot(v_rel, n)
     vt = v_rel - vn * n
     vt_soft = wp.sqrt(wp.dot(vt, vt) + vs * vs) - vs

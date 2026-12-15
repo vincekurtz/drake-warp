@@ -27,6 +27,7 @@ from drake_warp.constraints.holonomic.frames import (
 )
 from drake_warp.constraints.pairs import BodyPairSlots
 from drake_warp.constraints.regularization import near_rigid_parameters
+from drake_warp.math.scalar import ScalarInput, scalar_value
 from drake_warp.math.spatial import euler_vector
 
 wp.set_module_options({"enable_backward": False})
@@ -57,12 +58,12 @@ class WeldData:
     #   0 marks an inactive row.                                          [kg]
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=True)
 def _build_weld_rows(
     d: WeldData,
     pairs: BodyPairSlots,
-    dt: wp.float32,
-    beta: wp.float32,
+    step_size: ScalarInput,
+    beta: ScalarInput,
     joint_X_p: wp.array[wp.transform],
     joint_X_c: wp.array[wp.transform],
     body_q: wp.array[wp.transform],
@@ -71,7 +72,8 @@ def _build_weld_rows(
     body_response_cols: wp.array[int],
 ):
     """Build v̂, R⁻¹ and the slot topology. One thread per (env, weld)."""
-    parameters = near_rigid_parameters(dt, beta)
+    dt = scalar_value(step_size)
+    parameters = near_rigid_parameters(dt, scalar_value(beta))
     tau_d = parameters[0]
     eps = parameters[1]
     env, k = wp.tid()
@@ -112,7 +114,7 @@ def _build_weld_rows(
     seat_slot(env, d.slot_base + k, lbB, lbA, f, pairs)
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=True)
 def _eval_weld_quantities(
     active: wp.array[int],
     pairs: BodyPairSlots,

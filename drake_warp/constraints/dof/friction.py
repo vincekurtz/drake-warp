@@ -45,6 +45,7 @@ from drake_warp.intake.maps import (
     friction_supported_dofs,
     model_can_have_friction_terms,
 )
+from drake_warp.math.scalar import scalar_value
 
 wp.set_module_options({"enable_backward": False})
 
@@ -143,8 +144,10 @@ class JointFriction(DofConstraint):
             if tau_c <= wp.float32(0.0) or w <= wp.float32(0.0):
                 return
             # R = sigma*w, so 1/R = A_ii/sigma.
-            d.Rinv[env, i] = wp.float32(1.0) / (ctx.joint_friction_sigma * w)
-            d.gamma_max[env, i] = ctx.dt * tau_c
+            d.Rinv[env, i] = wp.float32(1.0) / (
+                scalar_value(ctx.joint_friction_sigma) * w
+            )
+            d.gamma_max[env, i] = scalar_value(ctx.dt) * tau_c
 
         return build
 

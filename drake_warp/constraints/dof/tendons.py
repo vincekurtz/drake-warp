@@ -42,7 +42,9 @@ Units: for revolute joints with unit coefficients, L [rad], v_c [rad/s], f
 import warp as wp
 from newton import Model, ModelBuilder
 
+from drake_warp.constraints.dof.actuator import actuator_terms
 from drake_warp.constraints.dof.base import CliqueConstraint, DofBuildContext
+from drake_warp.math.scalar import scalar_value
 
 wp.set_module_options({"enable_backward": False})
 
@@ -146,36 +148,6 @@ class TendonData:
     u: wp.array2d[wp.float32]
     e: wp.array2d[wp.float32]
     damping: wp.array2d[wp.float32]
-
-
-@wp.func
-def actuator_terms(
-    K: wp.float32,
-    u: wp.float32,
-    lo: wp.float32,
-    hi: wp.float32,
-    x: wp.float32,
-    dt: wp.float32,
-) -> wp.vec3:
-    """Return (γ_a, G_a, ℓ_a) of the clamped drive at actuator velocity x.
-
-    Requires K ≥ 0 and lo ≤ hi, under which ℓ_a is convex in x.
-    """
-    if K == wp.float32(0.0):
-        gamma = dt * wp.clamp(u, lo, hi)
-        return wp.vec3(gamma, wp.float32(0.0), -gamma * x)
-    y = u - K * x
-    if y > hi:
-        gamma = dt * hi
-        return wp.vec3(
-            gamma, wp.float32(0.0), gamma * (y - wp.float32(0.5) * hi) / K
-        )
-    if y < lo:
-        gamma = dt * lo
-        return wp.vec3(
-            gamma, wp.float32(0.0), gamma * (y - wp.float32(0.5) * lo) / K
-        )
-    return wp.vec3(dt * y, dt * K, wp.float32(0.5) * dt * y * y / K)
 
 
 class TendonDrive(CliqueConstraint):
@@ -305,7 +277,7 @@ class TendonDrive(CliqueConstraint):
                 effort = d.tendon_effort_limit[t]
                 if not (effort >= wp.float32(0.0)):
                     effort = wp.float32(0.0)
-                d.K[env, k] = ctx.dt * ke + kd
+                d.K[env, k] = scalar_value(ctx.dt) * ke + kd
                 d.u[env, k] = ke * (target_pos - length) + kd * target_vel
                 d.e[env, k] = effort
                 active = True

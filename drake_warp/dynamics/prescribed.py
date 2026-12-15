@@ -24,47 +24,27 @@ O(a h²) for root acceleration a). The first step after construction or
 any other time reads as one step of large velocity.
 """
 
+from weakref import ref
+
 import numpy as np
 import warp as wp
 
+from drake_warp._warp_internal import use_tape
 from drake_warp.intake.maps import kinematic_body_flags
 from drake_warp.intake.tree import tree_articulation_joints
+from drake_warp.math.scalar import (
+    ScalarInput,
+    scalar_input,
+    scalar_requires_grad,
+    scalar_value,
+)
+from drake_warp.math.tape import recording
 
 wp.set_module_options({"enable_backward": False})
 
 
-@wp.kernel
-def _root_frame_twists(
-    root_joints: wp.array[int],
-    joint_X_p: wp.array[wp.transform],
-    inv_dt: wp.float32,
-    primed: wp.array[int],
-    prev_X_p: wp.array[wp.transform],
-    joint_twist: wp.array[wp.spatial_vector],
-    motion_seen: wp.array[int],
-):
-    """One thread per world-rooted root joint j: V_WF by backward difference.
-
-    Writes `joint_twist[j]` = [v_WFo; ω] in W [m/s; rad/s] (see the module
-    docstring), sets `motion_seen[j]` if it is nonzero, and advances
-    `prev_X_p[j]` to the current X_WF.
-
-    Where `primed[j]` = 0 there is no previous pose: the twist is zero and the
-    history is seeded. The flag lives on the device so that a captured graph
-    captured on the first step still differences on replay.
-    """
-    i = wp.tid()
-    j = root_joints[i]
-    X1 = joint_X_p[j]
-    if primed[j] == 0:
-        primed[j] = 1
-        prev_X_p[j] = X1
-        joint_twist[j] = wp.spatial_vector(
-            wp.vec3(wp.float32(0.0), wp.float32(0.0), wp.float32(0.0)),
-            wp.vec3(wp.float32(0.0), wp.float32(0.0), wp.float32(0.0)),
-        )
-        return
-    X0 = prev_X_p[j]
+@wp.func
+def _root_twist(X0: wp.transform, X1: wp.transform, inv_dt: float):
     p1 = wp.transform_get_translation(X1)
     p0 = wp.transform_get_translation(X0)
     q1 = wp.transform_get_rotation(X1)
@@ -72,9 +52,13 @@ def _root_frame_twists(
 
     # The rotation carrying frame 0 onto frame 1, in W, as angle * axis.
     dq = q1 * wp.quat_inverse(q0)
-    s = wp.sqrt(dq[0] * dq[0] + dq[1] * dq[1] + dq[2] * dq[2])
-    omega = wp.vec3(wp.float32(0.0), wp.float32(0.0), wp.float32(0.0))
-    if s > wp.float32(1.0e-12):
+    s_squared = dq[0] * dq[0] + dq[1] * dq[1] + dq[2] * dq[2]
+    # The rotation logarithm has a finite derivative at zero rotation.
+    omega = wp.vec3(dq[0], dq[1], dq[2]) * (2.0 * inv_dt)
+    if dq[3] < 0.0:
+        omega = -omega
+    if s_squared > wp.float32(1.0e-24):
+        s = wp.sqrt(s_squared)
         w = dq[3]
         angle = wp.float32(2.0) * wp.atan2(s, wp.abs(w))
         sign = wp.float32(1.0)
@@ -82,20 +66,42 @@ def _root_frame_twists(
             sign = wp.float32(-1.0)
         omega = wp.vec3(dq[0], dq[1], dq[2]) * (sign * angle * inv_dt / s)
 
-    if (
-        p1[0] != p0[0]
-        or p1[1] != p0[1]
-        or p1[2] != p0[2]
-        or omega[0] != 0.0
-        or omega[1] != 0.0
-        or omega[2] != 0.0
-    ):
-        motion_seen[j] = 1
-    joint_twist[j] = wp.spatial_vector((p1 - p0) * inv_dt, omega)
+    return wp.spatial_vector((p1 - p0) * inv_dt, omega)
+
+
+@wp.kernel(enable_backward=True)
+def _root_frame_twists(
+    root_joints: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    step_size: ScalarInput,
+    was_primed: wp.array[int],
+    previous: wp.array[wp.transform],
+    joint_twist: wp.array[wp.spatial_vector],
+    motion_seen: wp.array[int],
+    primed: wp.array[int],
+    prev_X_p: wp.array[wp.transform],
+):
+    """One thread per root differences its pose and advances the history.
+
+    A recorded anchor uses separate read buffers so backward sees the pose
+    and reset flag that preceded this step. Forward-only calls alias them.
+    """
+    inv_dt = 1.0 / scalar_value(step_size)
+    j = root_joints[wp.tid()]
+    X1 = joint_X_p[j]
+    twist = wp.spatial_vector()
+    if was_primed[j] != 0:
+        twist = _root_twist(previous[j], X1, inv_dt)
+        for k in range(6):
+            if twist[k] != 0.0:
+                motion_seen[j] = 1
+                break
+    joint_twist[j] = twist
+    primed[j] = 1
     prev_X_p[j] = X1
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def _body_velocity_offsets(
     body_root_joint: wp.array[int],
     joint_twist: wp.array[wp.spatial_vector],
@@ -156,7 +162,7 @@ def _reset_body_offsets(
         body_offset[b] = wp.spatial_vector()
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def add_spatial(
     a: wp.array[wp.spatial_vector],
     b: wp.array[wp.spatial_vector],
@@ -244,7 +250,8 @@ class PrescribedRootMotion:
         )
         # The differenced history. `primed` is 0 until the first step seeds it
         # (and again after `reset()`), so that step infers no motion.
-        self.prev_X_p = wp.clone(model.joint_X_p)
+        self.recorded_anchor = None
+        self.prev_X_p = wp.clone(model.joint_X_p, requires_grad=False)
         self.primed = wp.zeros(
             (int(model.joint_count),), dtype=int, device=self.device
         )
@@ -264,6 +271,28 @@ class PrescribedRootMotion:
             device=self.device,
         )
 
+    def previous_anchor(self, tape):
+        """Return the previous anchor sampled on this tape."""
+        if self.recorded_anchor is not None:
+            owner, anchor = self.recorded_anchor
+            if owner() is tape:
+                return anchor
+        return None
+
+    def record_anchor(self, tape):
+        """Save the anchor for the next recorded step."""
+        self.recorded_anchor = None
+        if (
+            tape is not None
+            and self.active
+            and self.model.joint_X_p.requires_grad
+        ):
+            # The outer copy orders a later step's history derivative with
+            # respect to any intervening taped writes to the model.
+            anchor = wp.clone(self.model.joint_X_p)
+            anchor.grad.zero_()
+            self.recorded_anchor = (ref(tape), anchor)
+
     def compute(self, body_q: wp.array, dt: float) -> None:
         """Difference `joint_X_p` against the last step; update `body_offset`.
 
@@ -273,17 +302,37 @@ class PrescribedRootMotion:
         """
         if not self.active:
             return
+        step_size = scalar_input(dt)
+        trace = recording()
+        previous = self.prev_X_p
+        primed = self.primed
+        if trace is not None:
+            sampled = trace.previous_anchor
+            if (
+                self.model.joint_X_p.requires_grad
+                or sampled is not None
+                or scalar_requires_grad(step_size)
+            ):
+                with use_tape(None):
+                    primed = wp.clone(primed)
+                    previous = (
+                        wp.clone(previous) if sampled is None else sampled
+                    )
+            else:
+                trace.omit(_root_frame_twists)
         wp.launch(
             _root_frame_twists,
             dim=int(self.root_joints.shape[0]),
             inputs=[
                 self.root_joints,
                 self.model.joint_X_p,
-                wp.float32(1.0 / float(dt)),
-                self.primed,
-                self.prev_X_p,
+                step_size,
+                primed,
+                previous,
                 self.joint_twist,
                 self.motion_seen,
+                self.primed,
+                self.prev_X_p,
             ],
             device=self.device,
         )

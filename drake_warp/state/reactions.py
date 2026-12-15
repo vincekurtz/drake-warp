@@ -41,6 +41,7 @@ from drake_warp.constraints.pairs import BodyPairSlots
 from drake_warp.dynamics.free_motion import FreeMotion
 from drake_warp.dynamics.prescribed import PrescribedRootMotion
 from drake_warp.math.arrays import zero_many
+from drake_warp.math.scalar import ScalarInput, scalar_input, scalar_value
 from drake_warp.math.spatial import (
     dynamic_bias_force_com_world,
     gravity_force_com_world,
@@ -52,9 +53,47 @@ from drake_warp.solve import DrakeSolveResult
 wp.set_module_options({"enable_backward": False})
 
 
-@wp.kernel
-def _drake_body_accel_and_wrench(
+# The ancestor walk is a function so that Warp's adjoint replays it as a
+# unit. Inlined in the kernel, its derivatives are lost (see
+# `test_force_observations`).
+@wp.func
+def _acceleration(
+    joint: int,
+    X_WB: wp.transform,
+    body: int,
+    joint_child: wp.array[int],
+    joint_ancestor: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_S_s: wp.array[wp.spatial_vector],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    body_a_bias_s: wp.array[wp.spatial_vector],
+    v0: wp.array[wp.float32],
+    v1: wp.array[wp.float32],
     inv_dt: wp.float32,
+) -> wp.spatial_vector:
+    p_body = wp.transform_point(X_WB, body_com[body])
+
+    a = body_a_bias_s[body]
+    walk = joint
+    while walk != -1:
+        col_body = joint_child[walk]
+        p_col_body = p_body - wp.transform_point(
+            body_q[col_body], body_com[col_body]
+        )
+        dof_start = joint_qd_start[walk]
+        dof_end = joint_qd_start[walk + 1]
+        for dof in range(dof_start, dof_end):
+            qdd = (v1[dof] - v0[dof]) * inv_dt
+            a = a + shift_velocity(joint_S_s[dof], p_col_body) * qdd
+        walk = joint_ancestor[walk]
+
+    return a
+
+
+@wp.kernel(enable_backward=True)
+def _drake_body_accel_and_wrench(
+    step_size: ScalarInput,
     joint_is_tree: wp.array[wp.int32],
     joint_child: wp.array[int],
     joint_ancestor: wp.array[int],
@@ -87,6 +126,7 @@ def _drake_body_accel_and_wrench(
 
     `body_qdd` and `body_f_own` may be None to skip either output.
     """
+    inv_dt = 1.0 / scalar_value(step_size)
     joint = wp.tid()
     # A loop-closing joint is not a tree edge; its child's tree joint writes
     # this entry.
@@ -97,21 +137,21 @@ def _drake_body_accel_and_wrench(
         return
 
     X_WB = body_q[body]
-    p_body = wp.transform_point(X_WB, body_com[body])
-
-    a = body_a_bias_s[body]
-    walk = joint
-    while walk != -1:
-        col_body = joint_child[walk]
-        p_col_body = p_body - wp.transform_point(
-            body_q[col_body], body_com[col_body]
-        )
-        dof_start = joint_qd_start[walk]
-        dof_end = joint_qd_start[walk + 1]
-        for dof in range(dof_start, dof_end):
-            qdd = (v1[dof] - v0[dof]) * inv_dt
-            a = a + shift_velocity(joint_S_s[dof], p_col_body) * qdd
-        walk = joint_ancestor[walk]
+    a = _acceleration(
+        joint,
+        X_WB,
+        body,
+        joint_child,
+        joint_ancestor,
+        joint_qd_start,
+        joint_S_s,
+        body_q,
+        body_com,
+        body_a_bias_s,
+        v0,
+        v1,
+        inv_dt,
+    )
 
     if body_qdd:
         body_qdd[body] = a
@@ -130,9 +170,9 @@ def _drake_body_accel_and_wrench(
         body_f_own[body] = f - body_f_ext_s[body]
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def _drake_subtract_body_pair_wrench(
-    inv_dt: wp.float32,
+    step_size: ScalarInput,
     pairs: BodyPairSlots,
     slot_Gamma_BBcm_W: wp.array2d[wp.spatial_vector],
     body_f_own: wp.array[wp.spatial_vector],
@@ -144,6 +184,7 @@ def _drake_subtract_body_pair_wrench(
     added to A's F_own. An anchored A (index -1) is skipped. Atomic, since a
     body may belong to several slots.
     """
+    inv_dt = 1.0 / scalar_value(step_size)
     env, slot = wp.tid()
     if slot >= pairs.num_slots:
         return
@@ -165,7 +206,7 @@ def _drake_subtract_body_pair_wrench(
         )
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def _drake_body_parent_f(
     joint_is_tree: wp.array[wp.int32],
     joint_child: wp.array[int],
@@ -288,12 +329,10 @@ class BodyReactions:
         """
         if body_qdd is None and body_parent_f is None:
             return
-        if float(dt) <= 0.0:
-            return
+        step_size = scalar_input(dt)
 
         model = self.model
         fm = self.free_motion
-        inv_dt = wp.float32(1.0 / float(dt))
 
         # A body that is no joint's child is never written below, so the outputs
         # are cleared first. `zero_many` fuses the two clears into one launch.
@@ -308,7 +347,7 @@ class BodyReactions:
             _drake_body_accel_and_wrench,
             dim=model.joint_count,
             inputs=[
-                inv_dt,
+                step_size,
                 fm.joint_is_tree,
                 model.joint_child,
                 # Tree ancestors, not `model.joint_ancestor`: a loop closure
@@ -344,7 +383,7 @@ class BodyReactions:
                     _drake_subtract_body_pair_wrench,
                     dim=(int(pairs.active.shape[0]), num_slots),
                     inputs=[
-                        inv_dt,
+                        step_size,
                         pairs,
                         solve_result.slot_Gamma_BBcm_W,
                         self.body_f_own,

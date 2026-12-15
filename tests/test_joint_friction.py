@@ -169,8 +169,8 @@ class _ScalarLaw:
         self.constraints = DofConstraintSet([self.friction], Layout.of(model))
         ctx = DofBuildContext()
         ctx.dof_per_env = 1
-        ctx.dt = LAW_DT
-        ctx.joint_friction_sigma = LAW_SIGMA
+        ctx.dt.constant = LAW_DT
+        ctx.joint_friction_sigma.constant = LAW_SIGMA
         ctx.dof_kinematic = wp.array([kinematic], dtype=int, device="cpu")
         ctx.a_inv_diag = wp.full(
             (1, 1), 1.0 / LAW_A, dtype=wp.float32, device="cpu"

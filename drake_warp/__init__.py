@@ -54,16 +54,17 @@ Bcm, expressed in B.
 Batching. Newton replicates one model over E equal "worlds", called
 environments (envs) here. Array shapes are written [E, ...] for
 per-environment data; a flat index over all environments is env·N + i
-for N items per environment. All device floats are float32.
+for N items per environment. Physical state arrays are float32.
 """
 
 from drake_warp.hydroelastic import HydroelasticConfig, HydroelasticPipeline
 from drake_warp.params import DrakeParams
-from drake_warp.solve.status import SolveStatus
+from drake_warp.solve.status import GradientStatus, SolveStatus
 from drake_warp.solver import SolverDrake
 
 __all__ = [
     "DrakeParams",
+    "GradientStatus",
     "HydroelasticConfig",
     "HydroelasticPipeline",
     "SolveStatus",

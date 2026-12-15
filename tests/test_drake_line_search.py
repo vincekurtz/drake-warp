@@ -34,6 +34,7 @@ from drake_warp.constraints.dof.base import (
 )
 from drake_warp.constraints.pairs import BodyPairSlots
 from drake_warp.intake.maps import Layout
+from drake_warp.math.scalar import scalar_input
 from drake_warp.solve.linesearch import (
     _LS_FALLBACK_BISECTIONS,
     make_ls_solve_tiled,
@@ -295,7 +296,7 @@ class Harness:
             inputs=[
                 N,
                 BodyPairSlots(),
-                float(DT),
+                scalar_input(DT),
                 float(alpha_max),
                 float(ls_tolerance),
                 int(max_iterations),

@@ -20,7 +20,6 @@ class DrakeKernels:
 
     # body-pair family
     body_spatial_velocities: object
-    advance_body_velocities: object
     accumulate_pair_hessian_dense: object
     pair_relative_velocities: object
     # newton loop
@@ -37,7 +36,6 @@ def make_drake_kernel_table() -> DrakeKernels:
     """Return the shared table of kernels with no model specialization."""
     return DrakeKernels(
         body_spatial_velocities=_pairs.body_spatial_velocities,
-        advance_body_velocities=_pairs.advance_body_velocities,
         accumulate_pair_hessian_dense=_pairs.accumulate_pair_hessian_dense,
         pair_relative_velocities=_pairs.pair_relative_velocities,
         compute_scale=_assembly.compute_scale,

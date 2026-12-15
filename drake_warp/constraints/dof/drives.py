@@ -30,8 +30,10 @@ Units for a prismatic DOF (revolute in parentheses): K [N·s/m]
 import warp as wp
 from newton import JointTargetMode
 
+from drake_warp.constraints.dof.actuator import actuator_terms
 from drake_warp.constraints.dof.base import DofBuildContext, DofConstraint
 from drake_warp.intake.maps import model_can_have_drive_terms
+from drake_warp.math.scalar import scalar_value
 
 wp.set_module_options({"enable_backward": False})
 
@@ -138,7 +140,7 @@ class JointDrive(DofConstraint):
             if coord < 0 and kp > wp.float32(0.0):
                 return  # Position gain needs a coordinate.
 
-            K = ctx.dt * kp + kd
+            K = scalar_value(ctx.dt) * kp + kd
 
             q0 = wp.float32(0.0)
             qd = wp.float32(0.0)
@@ -149,9 +151,8 @@ class JointDrive(DofConstraint):
             if mode != JointTargetMode.POSITION:
                 vd = wp.float32(ctx.joint_target_vel[dof])
             u0 = wp.float32(ctx.joint_act[dof])
-            if K == wp.float32(0.0) and u0 == wp.float32(0.0):
-                return
-
+            # A zero-gain, zero-effort row applies no impulse but stays
+            # active, so that its gain and effort have derivatives.
             d.active[env, i] = 1
             d.K[env, i] = K
             d.b[env, i] = kp * (qd - q0) + kd * vd + u0
@@ -170,28 +171,8 @@ class JointDrive(DofConstraint):
                     wp.float32(0.0), wp.float32(0.0), wp.float32(0.0)
                 )
 
-            K = d.K[env, i]
             e = d.e[env, i]
-            y = -K * vc + d.b[env, i]
-            if K == wp.float32(0.0):
-                gamma = dt * wp.clamp(d.b[env, i], -e, e)
-                return wp.vec3(gamma, wp.float32(0.0), -gamma * vc)
-
-            gamma = wp.float32(0.0)
-            hdiag = wp.float32(0.0)
-            cost = wp.float32(0.0)
-            if y < -e:
-                gamma = -dt * e
-                cost = gamma * (y + wp.float32(0.5) * e) / K
-            elif y > e:
-                gamma = dt * e
-                cost = gamma * (y - wp.float32(0.5) * e) / K
-            else:
-                gamma = dt * y
-                hdiag = dt * K
-                cost = wp.float32(0.5) * y * y * dt / K
-
-            return wp.vec3(gamma, hdiag, cost)
+            return actuator_terms(d.K[env, i], d.b[env, i], -e, e, vc, dt)
 
         return terms
 

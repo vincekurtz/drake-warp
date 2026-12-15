@@ -171,7 +171,7 @@ def pair_jacobian_column(
 # -- Body spatial velocities ------------------------------------------
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=True)
 def body_spatial_velocities(
     active: wp.array[int],
     pairs: BodyPairSlots,
@@ -258,32 +258,7 @@ def body_spatial_velocities(
     )
 
 
-@wp.kernel(module="unique")
-def advance_body_velocities(
-    active: wp.array[int],
-    pairs: BodyPairSlots,
-    alpha: wp.array[wp.float32],
-    delta_V_WBcm_W: wp.array[wp.spatial_vector],
-    V_WBcm_W: wp.array[wp.spatial_vector],
-):
-    """Apply an accepted step to body velocities: V_WBcm_W += α J_B Δv.
-
-    J is fixed during the solve, so J(v + αΔv) = Jv + α(JΔv) avoids
-    re-forming Jv. One thread per body; the same guards as
-    `body_spatial_velocities`. `alpha` is per environment.
-    """
-    body_active = pairs.body_active
-    bodies_per_env = pairs.bodies_per_env
-    body = wp.tid()
-    env = body // bodies_per_env
-    if active[env] == 0:
-        return
-    if body_active[body] == 0:
-        return
-    V_WBcm_W[body] = V_WBcm_W[body] + alpha[env] * delta_V_WBcm_W[body]
-
-
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def pair_relative_velocities(
     active: wp.array[int],
     pairs: BodyPairSlots,
@@ -321,7 +296,7 @@ def pair_relative_velocities(
 # -- Constraint Hessian (dense reference version) -----------------------
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def accumulate_pair_hessian_dense(
     pairs: BodyPairSlots,
     dyn: DynamicsResult,
@@ -369,7 +344,6 @@ __all__ = [
     "BodyPairPools",
     "BodyPairSlots",
     "accumulate_pair_hessian_dense",
-    "advance_body_velocities",
     "body_spatial_velocities",
     "pair_jacobian_column",
     "pair_relative_velocities",

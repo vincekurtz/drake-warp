@@ -341,6 +341,7 @@ class FreeMotionTopologyMixin:
         joint_for_dof = np.full(dof_count, -1, dtype=np.int32)
 
         joint_type = model.joint_type.numpy()
+        self.revolute_only = bool(np.all(joint_type == int(JointType.REVOLUTE)))
         joint_qd_start = model.joint_qd_start.numpy()
         joint_dof_dim = model.joint_dof_dim.numpy()
 

@@ -23,6 +23,7 @@ import warp as wp
 
 from drake_warp.constraints.dof.base import CliqueConstraint, DofBuildContext
 from drake_warp.constraints.regularization import near_rigid_parameters
+from drake_warp.math.scalar import scalar_value
 
 wp.set_module_options({"enable_backward": False})
 
@@ -156,12 +157,14 @@ class MimicCoupler(CliqueConstraint):
             g = qf - c0 - c1 * ql
 
             w = ctx.a_inv_diag[env, lf] + c1 * c1 * ctx.a_inv_diag[env, ll]
-            parameters = near_rigid_parameters(ctx.dt, ctx.beta)
+            parameters = near_rigid_parameters(
+                scalar_value(ctx.dt), scalar_value(ctx.beta)
+            )
             R = parameters[1] * wp.max(w, wp.float32(1.0e-20))
 
             d.active[env, k] = 1
             d.coef1[env, k] = c1
-            d.vhat[env, k] = -g / (ctx.dt + parameters[0])
+            d.vhat[env, k] = -g / (scalar_value(ctx.dt) + parameters[0])
             d.Rinv[env, k] = wp.float32(1.0) / R
 
         return build

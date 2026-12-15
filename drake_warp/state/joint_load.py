@@ -30,6 +30,7 @@ import warp as wp
 from drake_warp.constraints.dof.base import DofConstraintSet
 from drake_warp.dynamics.free_motion import FreeMotion
 from drake_warp.dynamics.stage import DynamicsResult, dynamics_row_dot
+from drake_warp.math.scalar import ScalarInput, scalar_input, scalar_value
 from drake_warp.solve import DrakeSolveResult
 
 wp.set_module_options({"enable_backward": False})
@@ -46,7 +47,7 @@ def _make_joint_external_force_kernel(Payload, joint_internal_terms):
         A kernel launched over (E, N), one thread per DOF.
     """
 
-    @wp.kernel
+    @wp.kernel(enable_backward=True)
     def joint_external_force(
         dyn: DynamicsResult,
         cs: Payload,
@@ -57,10 +58,11 @@ def _make_joint_external_force_kernel(Payload, joint_internal_terms):
         joint_f: wp.array[wp.float32],
         dof_off_tree: wp.array[wp.float32],
         dof_kinematic: wp.array[int],
-        dt: wp.float32,
+        step_size: ScalarInput,
         joint_external_f: wp.array[wp.float32],
     ):
         """Thread (env, i) writes `joint_external_f[env*N + i]` = f_ext,i."""
+        dt = scalar_value(step_size)
         env, i = wp.tid()
         g = env * dof_per_env + i
         if dof_off_tree[g] != wp.float32(0.0) or dof_kinematic[g] != 0:
@@ -128,7 +130,7 @@ class JointExternalForce:
                 fm.joint_f_input,
                 fm.dof_off_tree,
                 fm.dof_kinematic,
-                float(dt),
+                scalar_input(dt),
             ],
             outputs=[out],
             device=out.device,

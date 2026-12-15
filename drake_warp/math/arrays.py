@@ -12,7 +12,7 @@ import warp as wp
 wp.set_module_options({"enable_backward": False})
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def copy_f32(src: wp.array[wp.float32], dst: wp.array[wp.float32]):
     i = wp.tid()
     dst[i] = src[i]
@@ -98,7 +98,7 @@ def _make_copy_kernel(dtype, count: int):
         raise ValueError(f"copy_many fuses 2-3 pairs, not {count}.")
     if count == 2:
 
-        @wp.kernel(module="unique")
+        @wp.kernel(module="unique", enable_backward=True)
         def c2(
             a_src: wp.array[dtype],
             a_dst: wp.array[dtype],
@@ -113,7 +113,7 @@ def _make_copy_kernel(dtype, count: int):
 
         return c2
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=True)
     def c3(
         a_src: wp.array[dtype],
         a_dst: wp.array[dtype],

@@ -15,6 +15,8 @@ from drake_warp.dynamics.free_motion.kernels_id import (
     eval_rigid_body_dynamics_parallel,
     make_eval_rigid_id_tiled_articulations,
     make_eval_rigid_tau_no_drives_tiled,
+    make_id_level,
+    tau_level,
 )
 from drake_warp.dynamics.free_motion.kernels_jacobian import (
     eval_rigid_jacobian_columns,
@@ -24,6 +26,8 @@ from drake_warp.dynamics.free_motion.topology import FreeMotionTopologyMixin
 from drake_warp.intake.field_readers import body_gravity_compensation
 from drake_warp.intake.support import check_supported_topology
 from drake_warp.math.arrays import copy_f32, copy_many, zero_many
+from drake_warp.math.scalar import scalar_input
+from drake_warp.math.tape import copy_array
 
 
 class FreeMotion(FreeMotionTopologyMixin):
@@ -64,7 +68,78 @@ class FreeMotion(FreeMotionTopologyMixin):
         """The Warp device that owns the free-motion work buffers."""
         return self.model.device
 
-    def forward_kinematics(self, state: State) -> None:
+    def recording_workspace(self, trace, *, reactions, jacobian):
+        """Seat the private sweep buffers and register their reverse kernels."""
+        trace.borrow(
+            self.tree_articulation_first,
+            self.tree_articulation_joints,
+            self.joint_ancestor,
+            self.articulation_level_joint_index,
+            self.articulation_J_start,
+            self.articulation_M_start,
+            self.articulation_M_rows,
+            self.articulation_J_cols,
+            self.articulation_dof_start,
+            self.crb_subtree_start,
+            self.crb_subtree_joint,
+            self.dof_joint_index,
+            self.joint_is_tree,
+            self.joint_support_mask,
+            self.dof_local_joint_slot,
+        )
+        if not reactions:
+            trace.borrow(self.body_I_s)
+        if not jacobian:
+            trace.borrow(self.J)
+            trace.omit(
+                eval_rigid_jacobian_columns, eval_rigid_jacobian_parallel
+            )
+        for kernel in (self._rigid_id_tiled, self._rigid_tau_tiled):
+            trace.record_with(kernel, self._record_sweep)
+        names = [
+            "joint_q_input",
+            "joint_qd_input",
+            "joint_f_input",
+            "body_f_ext_s",
+            "body_ft_s",
+            "crb_mass",
+            "crb_h",
+            "crb_inertia",
+        ]
+        if not self.loop_closures:
+            names.extend(
+                ("crb_self_mass", "crb_self_h", "crb_self_inertia", "dof_S_ref")
+            )
+        return trace.private_workspace(self, names)
+
+    def _record_sweep(self, record, kernel, dim, max_blocks, inputs, device):
+        forward = kernel is self._rigid_id_tiled
+        joint_ids, levels, width, *args = inputs
+        # One thread per chain or one warp per branching tree. Wider
+        # trees, shallow branches and branching CPU sweeps synchronize
+        # by kernel launch, retaining their level-wise accumulation order.
+        warp_sweep = device.is_cuda and 1 < width <= 32 and levels > 3
+        count = levels if width == 1 or warp_sweep else 1
+        lanes = 32 if warp_sweep else width
+        for start in range(0, levels, count):
+            level = start if forward else levels - 1 - start
+            record(
+                make_id_level(
+                    self.revolute_only, self.model.joint_X_c.requires_grad
+                )
+                if forward
+                else tau_level,
+                (dim[0] if isinstance(dim, tuple) else dim, lanes),
+                max_blocks,
+                [joint_ids, levels, width, level, count, *args],
+                [],
+                device,
+                32 if warp_sweep or width == 1 else 0,
+            )
+
+    def forward_kinematics(
+        self, state: State, *, body_velocity=None, trace=None
+    ) -> None:
         """Write `state.body_q`, `body_qd` from `joint_q`, `joint_qd`.
 
         Equivalent to `newton.eval_fk`, using the forward sweep. Overwrites
@@ -73,7 +148,11 @@ class FreeMotion(FreeMotionTopologyMixin):
 
         Args:
             state: Newton state, updated in place.
+            body_velocity: Optional destination for the computed body velocity.
+            trace: Recorder retaining the input-time scratch for backward.
         """
+        if trace is not None:
+            trace.new_version(self.joint_S_s, self.body_a_s)
         model = self.model
         wp.launch_tiled(
             self._rigid_id_tiled,
@@ -97,7 +176,7 @@ class FreeMotion(FreeMotionTopologyMixin):
                 model.joint_X_p,
                 model.joint_X_c,
                 self.joint_S_s,
-                state.body_qd,
+                state.body_qd if body_velocity is None else body_velocity,
                 self.body_a_s,
             ],
             device=model.device,
@@ -181,15 +260,7 @@ class FreeMotion(FreeMotionTopologyMixin):
             dt: Time step h [s].
             assemble_jacobian: Whether to build J_B for every body. When
                 False, the caller runs `assemble_jacobian` itself.
-
-        Raises:
-            NotImplementedError: If `state_in` requires gradients.
         """
-        if getattr(state_in, "requires_grad", False):
-            raise NotImplementedError(
-                "FreeMotion does not support grad states."
-            )
-
         self._snapshot_inputs(state_in, control)
         self._compute_core(state_in, dt, assemble_jacobian=assemble_jacobian)
 
@@ -454,7 +525,7 @@ class FreeMotion(FreeMotionTopologyMixin):
         elif body_f is self.body_f_ext_s:
             return
         elif body_f.dtype == wp.spatial_vector:
-            wp.copy(dest=self.body_f_ext_s, src=body_f)
+            copy_array(self.body_f_ext_s, body_f)
         else:
             raise TypeError("state.body_f must have dtype wp.spatial_vector.")
 
@@ -514,7 +585,7 @@ class FreeMotion(FreeMotionTopologyMixin):
                 self.joint_qd_input,
                 self.joint_tau,
                 self.dof_kinematic,
-                float(dt),
+                scalar_input(dt),
                 self.free_motion_joint_r,
             ],
             device=model.device,

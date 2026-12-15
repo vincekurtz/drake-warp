@@ -10,16 +10,18 @@ from __future__ import annotations
 
 import warp as wp
 
+from drake_warp.math.scalar import ScalarInput, scalar_value
+
 wp.set_module_options({"enable_backward": False})
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def assemble_dof_diagonal(
     joint_armature: wp.array[wp.float32],
     joint_damping: wp.array[wp.float32],
     dof_off_tree: wp.array[wp.float32],
     dof_kinematic: wp.array[int],
-    dt: wp.float32,
+    step_size: ScalarInput,
     dof_diagonal: wp.array[wp.float32],
 ):
     """One thread per DOF: the diagonal `dof_diagonal` = A_ii - M_ii.
@@ -33,6 +35,7 @@ def assemble_dof_diagonal(
     dummy DOFs (`dof_off_tree` = 1) take a unit diagonal and no damping: r is
     zero there, so the minimizer holds them at zero velocity.
     """
+    dt = scalar_value(step_size)
     i = wp.tid()
     d = joint_armature[i] + dof_off_tree[i]
     if dof_off_tree[i] == wp.float32(0.0) and dof_kinematic[i] == 0:
@@ -40,7 +43,7 @@ def assemble_dof_diagonal(
     dof_diagonal[i] = d
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def assemble_dynamics_matrix_multi_env(
     a_env: wp.array3d[wp.float32],
     m_flat: wp.array[wp.float32],

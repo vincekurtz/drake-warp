@@ -28,7 +28,7 @@ from drake_warp.math.spatial import (
 wp.set_module_options({"enable_backward": False})
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def eval_rigid_jacobian_columns(
     articulation_joint_start: wp.array[int],
     articulation_joint_count: wp.array[int],
@@ -90,7 +90,7 @@ def eval_rigid_jacobian_columns(
 
 # Ancestor walk adapted from featherstone/kernels.py `eval_rigid_jacobian`;
 # see the module docstring.
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def eval_rigid_jacobian_parallel(
     articulation_joint_start: wp.array[int],
     articulation_joint_count: wp.array[int],

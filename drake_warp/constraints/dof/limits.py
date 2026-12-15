@@ -33,6 +33,7 @@ from drake_warp.intake.maps import (
     model_can_have_limit_terms,
     model_can_have_velocity_limit_terms,
 )
+from drake_warp.math.scalar import scalar_value
 
 wp.set_module_options({"enable_backward": False})
 
@@ -145,7 +146,9 @@ class JointLimit(DofConstraint):
             u_active = int(0)
             vhat_l = wp.float32(0.0)
             vhat_u = wp.float32(0.0)
-            parameters = near_rigid_parameters(ctx.dt, ctx.beta)
+            parameters = near_rigid_parameters(
+                scalar_value(ctx.dt), scalar_value(ctx.beta)
+            )
             R = parameters[1] * wp.max(
                 ctx.a_inv_diag[env, i], wp.float32(1.0e-20)
             )
@@ -157,7 +160,7 @@ class JointLimit(DofConstraint):
                 and ctx.joint_limit_ke[dof] > 0.0
             ):
                 q0 = ctx.joint_q[coord]
-                denom = ctx.dt + parameters[0]
+                denom = scalar_value(ctx.dt) + parameters[0]
                 lower = wp.float32(ctx.joint_limit_lower[dof])
                 upper = wp.float32(ctx.joint_limit_upper[dof])
                 if wp.isfinite(lower) and lower > wp.float32(-_LIMIT_SENTINEL):

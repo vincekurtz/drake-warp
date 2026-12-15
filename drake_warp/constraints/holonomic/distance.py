@@ -35,6 +35,7 @@ from drake_warp.constraints.holonomic.frames import (
 )
 from drake_warp.constraints.pairs import BodyPairSlots
 from drake_warp.constraints.regularization import near_rigid_parameters
+from drake_warp.math.scalar import ScalarInput, scalar_value
 
 wp.set_module_options({"enable_backward": False})
 
@@ -70,12 +71,12 @@ class DistanceData:
     Rinv: wp.array2d[wp.float32]  # R⁻¹ from w; 0 marks an inactive row. [kg]
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=True)
 def _build_distance_rows(
     d: DistanceData,
     pairs: BodyPairSlots,
-    dt: wp.float32,
-    beta: wp.float32,
+    step_size: ScalarInput,
+    beta: ScalarInput,
     joint_X_p: wp.array[wp.transform],
     joint_X_c: wp.array[wp.transform],
     body_q: wp.array[wp.transform],
@@ -91,7 +92,8 @@ def _build_distance_rows(
     One thread per (env, row). s_min and s_max are read each step from
     `joint_limit_lower` and `joint_limit_upper` at the joint's first DOF.
     """
-    parameters = near_rigid_parameters(dt, beta)
+    dt = scalar_value(step_size)
+    parameters = near_rigid_parameters(dt, scalar_value(beta))
     tau_d = parameters[0]
     eps = parameters[1]
     env, k = wp.tid()
@@ -190,7 +192,7 @@ def _distance_terms(
     return wp.vec3(gamma, hdiag, cost)
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=True)
 def _eval_distance_quantities(
     active: wp.array[int],
     pairs: BodyPairSlots,

@@ -23,6 +23,7 @@ from drake_warp.dynamics.stage import (
     dynamics_row_dot,
     has_identity_jacobian,
 )
+from drake_warp.math.scalar import ScalarInput, scalar_value
 from drake_warp.solve.status import SolveStatus
 
 wp.set_module_options({"enable_backward": False})
@@ -33,7 +34,7 @@ def _block_barrier():
     pass
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=True)
 def compute_scale(
     dof_per_env: int,
     dyn: DynamicsResult,
@@ -57,7 +58,7 @@ def compute_scale(
         a_inv_diag[env, i] = di * di
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def init_newton_state(
     newton_active: wp.array[int],
     converged_env: wp.array[int],
@@ -91,11 +92,12 @@ _STEP_FLOOR_ULPS = 8.0
 _FLOAT32_EPS = 1.1920929e-7
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def update_active_conditional(
     dof_per_env: int,
     max_iterations: int,
     closing_an_iteration: int,
+    require_stationarity: bool,
     tolerance: wp.float32,
     d_scale: wp.array2d[wp.float32],
     grad: wp.array2d[wp.float32],
@@ -126,7 +128,8 @@ def update_active_conditional(
         2. decrement:  -∇ℓᵀΔv ≤ θ²      (k > 0, Newton direction only)
         3. step:       max(1, α) ‖D⁻¹ Δv‖ ≤ θ_Δ  (k > 0)
 
-    Test 2 uses the full direction, independent of α; the diagonal fallback
+    With `require_stationarity`, only test 1 suffices above the float32
+    floor. Test 2 uses the full direction, independent of α. The fallback
     has no decrement interpretation. Test 3's scale omits ‖D j‖: before
     convergence a stiff contact can carry an impulse far above the momentum
     terms while its curvature keeps the step small, and a threshold scaled
@@ -136,7 +139,8 @@ def update_active_conditional(
     convergence (CONVERGED), when the last search returned α ≤ 0 or a
     non-descent direction (REJECTED_DIRECTION, unless a search error was
     already recorded), when ‖D⁻¹ α Δv‖ is at or below the float32 floor
-    8·eps32·m (STAGNATION), or after `max_iterations` iterations
+    8·eps32·m (CONVERGED_TO_PRECISION if test 2 holds, else STAGNATION),
+    or after `max_iterations` iterations
     (NEWTON_ITERATION_LIMIT, unless a search error was recorded). Otherwise
     it increments `active_count[0]`, which drives the graph's while loop.
 
@@ -198,7 +202,11 @@ def update_active_conditional(
             return
         # 2. Decrease predicted along the full Newton direction.
         # A diagonal fallback has no Newton-decrement interpretation.
-        if direction_kind[env] == 1 and -dell0[env] <= tol * tol:
+        if (
+            not require_stationarity
+            and direction_kind[env] == 1
+            and -dell0[env] <= tol * tol
+        ):
             newton_active[env] = 0
             converged_env[env] = 1
             ls_status[env] = int(SolveStatus.CONVERGED)
@@ -206,16 +214,30 @@ def update_active_conditional(
         # 3. Both the full direction and the accepted step must be small.
         step_norm = wp.sqrt(step_norm_sq[env])
         step_tol = tolerance * momentum
-        if step_norm <= wp.min(alpha[env], wp.float32(1.0)) * step_tol:
+        if (
+            not require_stationarity
+            and step_norm <= wp.min(alpha[env], wp.float32(1.0)) * step_tol
+        ):
             newton_active[env] = 0
             converged_env[env] = 1
             ls_status[env] = int(SolveStatus.CONVERGED)
             return
-        # Float32 resolution of the accepted step.
+        # Float32 floor on the step, reachable only when step_tol is below it
+        # or `require_stationarity` skipped tests 2 and 3.
         step_floor = wp.float32(_STEP_FLOOR_ULPS * _FLOAT32_EPS) * momentum
         if step_norm <= step_floor:
             newton_active[env] = 0
-            ls_status[env] = int(SolveStatus.STAGNATION)
+            # Rounding may keep test 1 out of reach here. Test 2's decrement
+            # λ_k describes v_k, the iterate before this step, and the exact
+            # line search lowered ℓ from there, so for a locally quadratic ℓ
+            # ½‖v - v*‖²_H ≤ ℓ(v_k) - ℓ* = λ_k²/2 ≤ θ²/2. Without
+            # `require_stationarity`, test 2 would already have stopped the
+            # solve, so this branch is reached only with it.
+            if direction_kind[env] == 1 and -dell0[env] <= tol * tol:
+                converged_env[env] = 1
+                ls_status[env] = int(SolveStatus.CONVERGED_TO_PRECISION)
+            else:
+                ls_status[env] = int(SolveStatus.STAGNATION)
             return
 
     if k >= max_iterations:
@@ -235,7 +257,7 @@ def update_active_conditional(
     wp.atomic_add(active_count, 0, 1)
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def pack_pair_hessian_products(
     first_env: int,
     active: wp.array[int],
@@ -317,13 +339,13 @@ def make_assemble_gradient_terms(Payload, dof_terms, clique_grad):
         The `assemble_gradient_terms` kernel.
     """
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=True)
     def assemble_gradient_terms(
         active: wp.array[int],
         pairs: BodyPairSlots,
         dyn: DynamicsResult,
         dof_per_env: int,
-        dt: wp.float32,
+        step_size: ScalarInput,
         Gamma_BBcm_W: wp.array2d[wp.spatial_vector],
         minus_Gamma_AAcm_W: wp.array2d[wp.spatial_vector],
         cs: Payload,
@@ -353,6 +375,7 @@ def make_assemble_gradient_terms(Payload, dof_terms, clique_grad):
         which also stores the row's G_c in `row_hessian` for the Hessian
         assemblies. `reduce_state_terms` sums the per-DOF costs.
         """
+        dt = scalar_value(step_size)
         env, i = wp.tid()
         if i >= dof_per_env:
             return
@@ -465,7 +488,7 @@ def make_reduce_state_terms(block_dim: int):
     T = int(block_dim)
     vec4 = wp.vec4
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def reduce_state_terms(
         active: wp.array[int],
         dof_per_env: int,
@@ -535,7 +558,7 @@ def make_hessian_from_products(Payload, clique_entry):
         The `hessian_from_products` kernel.
     """
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def hessian_from_products(
         first_env: int,
         active: wp.array[int],
@@ -632,7 +655,7 @@ def make_tiled_hessian_assembly(
             return dtype(1.0) / wp.sqrt(d)
         return dtype(1.0)
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def hessian_assemble_tiled(
         active: wp.array[int],
         pairs: BodyPairSlots,

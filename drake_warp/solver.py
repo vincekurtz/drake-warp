@@ -18,6 +18,7 @@ from newton.solvers import SolverBase
 from newton.solvers.experimental.coupled import CouplingInterface
 from typing_extensions import override
 
+from drake_warp._warp_internal import active_tape, use_tape
 from drake_warp.constraints.base import BodyPairConstraintSet
 from drake_warp.constraints.contact.constraint import ContactConstraint
 from drake_warp.constraints.contact.material import (
@@ -44,8 +45,19 @@ from drake_warp.intake.support import (
     check_supported_model_features,
     check_supported_tendons,
 )
-from drake_warp.params import DrakeParams, require_finite_float32
+from drake_warp.math.scalar import ScalarInput, scalar_input, scalar_value
+from drake_warp.math.tape import copy_array
+from drake_warp.params import (
+    PHYSICAL_PARAMETERS,
+    DrakeParams,
+    require_finite_float32,
+)
 from drake_warp.solve import DrakeConvexSolve, DrakeSolveResult
+from drake_warp.solve.recording import (
+    DIFFERENTIABLE_INPUTS,
+    StepTrace,
+    gradient_outputs,
+)
 from drake_warp.state.integrate import integrate_positions
 from drake_warp.state.joint_load import JointExternalForce
 from drake_warp.state.reactions import BodyReactions
@@ -76,10 +88,10 @@ _REST_POSE_FLAGS = int(ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES)
 _HOST_REFRESH_FLAGS = _DOF_GATE_FLAGS | int(ModelFlags.BODY_PROPERTIES)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=True)
 def _drake_writeback_contact_forces(
     bodies_per_env: int,
-    inv_dt: wp.float32,
+    step_size: ScalarInput,
     env_pair_total: wp.array[int],
     pair_source_contact: wp.array2d[int],
     pair_patch: wp.array2d[int],
@@ -100,6 +112,7 @@ def _drake_writeback_contact_forces(
     force [f; p_0C_W × f] on body0 about its COM, expressed in W, to
     `out_force[contact]`. `inv_dt` is 1/h [1/s].
     """
+    inv_dt = 1.0 / scalar_value(step_size)
     env, slot = wp.tid()
     if slot >= env_pair_total[env]:
         return
@@ -214,6 +227,9 @@ class SolverDrake(SolverBase, CouplingInterface):
     Config = DrakeParams
     """Alias for `DrakeParams`."""
 
+    differentiable_inputs = DIFFERENTIABLE_INPUTS
+    """Supported step input arrays grouped by owner."""
+
     @classmethod
     @override
     def register_custom_attributes(cls, builder) -> None:
@@ -321,6 +337,12 @@ class SolverDrake(SolverBase, CouplingInterface):
                 f"{type(config).__name__}."
             )
         check_supported_model_features(model)
+        for name in PHYSICAL_PARAMETERS:
+            field = getattr(config, name)
+            if isinstance(field, wp.array) and field.device != model.device:
+                raise ValueError(
+                    f"{name} must be on the model device {model.device}."
+                )
         self.config = config
 
         # `Dynamics` owns free motion, the Jacobian layout and the per-world
@@ -375,6 +397,7 @@ class SolverDrake(SolverBase, CouplingInterface):
         self.dof_per_env = self.dof_count // max(self.num_envs, 1)
         self.last_contacts: object | None = None
         self.last_dynamics_result: DynamicsResult | None = None
+        self.last_gradient_status: wp.array | None = None
         self.last_solve_result: DrakeSolveResult | None = None
         # Result arrays are updated by graph replay; callers opt into host
         # synchronization by reading them with numpy().
@@ -427,8 +450,8 @@ class SolverDrake(SolverBase, CouplingInterface):
         """
         self.last_contacts = None
         self.last_dynamics_result = None
+        self.last_gradient_status = None
         self.last_solve_result = None
-        self._last_dt = 0.0
         wp.copy(dest=self.convex_solve.v_flat, src=self.model.joint_qd)
         self.dynamics.reset_prescribed_motion()
 
@@ -515,7 +538,7 @@ class SolverDrake(SolverBase, CouplingInterface):
         state_out: State,
         control: Control | None,
         contacts: Contacts | None,
-        dt: float,
+        dt: float | wp.array,
         *,
         observables: SolverBase.Observables | None = None,
     ) -> None:
@@ -526,18 +549,30 @@ class SolverDrake(SolverBase, CouplingInterface):
         poses and velocities. A failed solve does not raise; see
         `last_solve_result.ls_status`.
 
+        On a Warp tape the backward pass differentiates the stationarity
+        residual at the accepted velocity, holding contact identities fixed.
+        Real-valued fields of supplied contacts can receive gradients.
+        `differentiable_inputs` lists the supported input fields.
+        After a recorded step, `last_gradient_status` holds an array of
+        `GradientStatus` codes, one per world, updated by each backward pass.
+        An unrecorded step sets the attribute to `None`.
+
         Args:
             state_in: State at step n: joint coordinates, velocities, and
                 applied body forces.
-            state_out: State to write step n + 1 to. May be `state_in`.
+            state_out: State to write step n + 1 to. Recorded steps require
+                distinct input and output arrays. Forward-only steps may alias.
                 Applied forces are not cleared.
             control: Joint targets, feedforward joint forces, and
                 `control.drake` tendon targets. `None` uses the model's
                 default control.
             contacts: Contacts generated at `state_in`. `None` disables
                 contact for this step.
-            dt: Time step h [s]. Must be positive and finite in float32. A
-                captured graph keeps the value used during capture.
+            dt: Positive finite time step h [s]. A host scalar is checked
+                and is constant during capture. A float32 Warp array of shape
+                (1,) on the model device can receive gradients. Its value is
+                read on the device, never checked, so the caller must keep it
+                positive and finite.
             observables: Optional container from `observables()` selecting
                 quantities to compute. A requested `contact_f` is indexed
                 like the `contacts` passed here, whose capacity must not
@@ -547,21 +582,79 @@ class SolverDrake(SolverBase, CouplingInterface):
                 NaN where `body_reaction_supported` is False.
 
         Raises:
-            ValueError: `dt` or an observable request is invalid.
-            NotImplementedError: `state_in` requires gradients, or
-                `contacts` came from a `CollisionPipeline` with body-pair
-                contact reduction.
+            ValueError: `dt` or an observable request is invalid, or a recorded
+                step aliases the input and output states.
+            NotImplementedError: Contacts use body-pair contact reduction.
         """
+        self._validate_dt(dt)
+        outer = active_tape()
+        if outer is None:
+            self._step(state_in, state_out, control, contacts, dt, observables)
+            self.dynamics.prescribed.record_anchor(None)
+            return
+        outputs = gradient_outputs(state_out, observables, contacts)
+        if not outputs:
+            with use_tape(None):
+                self._step(
+                    state_in, state_out, control, contacts, dt, observables
+                )
+            self.dynamics.prescribed.record_anchor(outer)
+            return
+        control = self._default_control if control is None else control
+        trace = StepTrace(
+            self,
+            state_in=state_in,
+            state_out=state_out,
+            control=control,
+            contacts=contacts,
+            dt=dt,
+            observables=observables,
+            outputs=outputs,
+            outer=outer,
+        )
+        with (
+            use_tape(trace),
+            self.dynamics.recording_workspace(
+                trace,
+                reactions=trace.computes_reactions,
+                jacobian=not trace.no_pairs or trace.has_forces,
+            ),
+        ):
+            self._step(
+                state_in, state_out, control, contacts, dt, observables, trace
+            )
+            trace.finish(outer)
+        self.dynamics.prescribed.record_anchor(outer)
+        self.last_gradient_status = trace.adjoint.status
+
+    def _validate_dt(self, dt):
+        if isinstance(dt, wp.array):
+            if (
+                dt.shape != (1,)
+                or dt.dtype != wp.float32
+                or dt.device != self.model.device
+            ):
+                raise ValueError(
+                    "dt must be a (1,) float32 array on the model device."
+                )
+            return
         require_finite_float32(dt, "dt")
         if dt <= 0.0:
             raise ValueError(
                 f"dt must be a finite positive real number [s], got {dt!r}."
             )
-        dt = float(dt)
-        if getattr(state_in, "requires_grad", False):
-            raise NotImplementedError(
-                "SolverDrake does not support grad states."
-            )
+
+    def _step(
+        self,
+        state_in,
+        state_out,
+        control,
+        contacts,
+        dt,
+        observables,
+        trace=None,
+    ):
+        dt = scalar_input(dt)
         self.validate_observables(observables, contacts)
         check_supported_contacts(contacts)
         body_qdd = self._observable_or_state_array(
@@ -578,16 +671,19 @@ class SolverDrake(SolverBase, CouplingInterface):
 
         for live, saved in self._coupling_history:
             wp.copy(saved, live)
-        self.dynamics.compute(state_in, control, float(dt))
+        self.dynamics.compute(state_in, control, dt)
         self.body_pair_constraints.build(
-            BodyPairBuildContext(contacts=contacts, dt=float(dt))
+            BodyPairBuildContext(contacts=contacts, dt=dt)
         )
-        dyn_result = self.dynamics.result()
+        dyn_result = self.dynamics.result(
+            differentiate_anchor=trace is not None
+            and self.model.joint_X_p.requires_grad
+        )
 
         solve_result = self.convex_solve.solve(
             dyn_result,
             self.dynamics.r,
-            float(dt),
+            dt,
             state=state_in,
             joint_target_q=target_q,
             joint_target_vel=target_qd,
@@ -607,7 +703,7 @@ class SolverDrake(SolverBase, CouplingInterface):
             body_parent_f,
             self.body_pair_constraints.slots,
             solve_result,
-            float(dt),
+            dt,
         )
         self._mirror_state_attribute(state_out, "body_qdd", body_qdd)
         self._mirror_state_attribute(state_out, "body_parent_f", body_parent_f)
@@ -618,7 +714,7 @@ class SolverDrake(SolverBase, CouplingInterface):
                 observables.joint_external_f,
                 dyn_result,
                 solve_result,
-                float(dt),
+                dt,
             )
 
         integrate_positions(
@@ -627,26 +723,38 @@ class SolverDrake(SolverBase, CouplingInterface):
             state_out,
             solve_result.v_flat,
             self.free_motion.dof_kinematic,
-            float(dt),
+            dt,
         )
-        self.free_motion.forward_kinematics(state_out)
-        # Forward kinematics supplies Jv. Add the prescribed root twist.
-        self.dynamics.add_prescribed_velocity(state_out.body_qd)
+        if trace is not None:
+            trace.before_fk()
+        # `body_qd` from forward kinematics is `J v`; a fixed base animated
+        # through `joint_X_p` moves too, and its velocity is reported as well.
+        # A recorded step adds out of place: the add's adjoint reads the
+        # velocity from forward kinematics.
+        body_qd = state_out.body_qd
+        if trace is not None and self.dynamics.prescribed.active:
+            body_qd = self.dynamics.fk_body_velocity
+        self.free_motion.forward_kinematics(
+            state_out, body_velocity=body_qd, trace=trace
+        )
+        self.dynamics.add_prescribed_velocity(body_qd, out=state_out.body_qd)
 
+        self.last_gradient_status = None
         self.last_dynamics_result = dyn_result
         self.last_solve_result = solve_result
-        self._last_dt = float(dt)
 
         if observables is not None and observables.is_requested(
             SolverBase.ObservableKind.CONTACT_F
         ):
-            self._write_contact_forces(observables.contact_f, contacts)
+            self._write_contact_forces(observables.contact_f, contacts, dt)
             legacy_force = getattr(contacts, "force", None)
             if (
                 legacy_force is not None
                 and legacy_force.ptr != observables.contact_f.ptr
             ):
-                legacy_force.assign(observables.contact_f)
+                copy_array(
+                    legacy_force, observables.contact_f, count=legacy_force.size
+                )
 
     @staticmethod
     def _observable_or_state_array(
@@ -671,7 +779,7 @@ class SolverDrake(SolverBase, CouplingInterface):
             and destination is not None
             and destination.ptr != source.ptr
         ):
-            destination.assign(source)
+            copy_array(destination, source)
 
     @override
     def notify_model_changed(self, flags: int) -> None:
@@ -751,7 +859,7 @@ class SolverDrake(SolverBase, CouplingInterface):
             self.contact.refresh_kinematic_bodies()
 
     def _write_contact_forces(
-        self, force: wp.array, contacts: Contacts
+        self, force: wp.array, contacts: Contacts, dt
     ) -> None:
         """Write the last step's contact forces to `force`, indexed like
         `contacts`. Contacts the solver did not retain get zero."""
@@ -761,15 +869,12 @@ class SolverDrake(SolverBase, CouplingInterface):
         force.zero_()
         if shape0 is None or sr is None or sr.pair_gamma_W is None:
             return
-        dt = float(self._last_dt)
-        if dt <= 0.0:
-            return
         wp.launch(
             _drake_writeback_contact_forces,
             dim=(self.num_envs, self.max_rigid_contacts),
             inputs=[
                 int(self.contact.bodies_per_env),
-                float(1.0 / dt),
+                dt,
                 pr.env_pair_total,
                 pr.pair_source_contact,
                 pr.pair_patch,

@@ -77,7 +77,7 @@ def test_dof_rows(test, device):
         setattr(ctx, name, getattr(model, name))
     for h in (0.01, 1e-4, 1e-6):
         for beta in (0.01, 0.1, 1.0):
-            ctx.dt, ctx.beta = h, beta
+            ctx.dt.constant, ctx.beta.constant = h, beta
             constraints.build(ctx)
             test.assertIs(constraints.build_kernel, kernel)
             tau_d, r_scale = reference(h, beta)

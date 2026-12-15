@@ -36,7 +36,7 @@ wp.set_module_options({"enable_backward": False})
 
 @wp.func
 def is_identity_transform(X: wp.transform) -> bool:
-    """Whether X is exactly the identity, for either quaternion sign.
+    """Whether composing X preserves the stored pose, including quaternion sign.
 
     Evaluated on the live anchor, so in-place `joint_X_c` edits need no
     notification.
@@ -50,7 +50,7 @@ def is_identity_transform(X: wp.transform) -> bool:
         and q[0] == 0.0
         and q[1] == 0.0
         and q[2] == 0.0
-        and wp.abs(q[3]) == 1.0
+        and q[3] == 1.0
     )
 
 
@@ -59,10 +59,11 @@ def compose_child_body_transform(
     X_WF: wp.transform,
     X_FM: wp.transform,
     X_BM: wp.transform,
+    shortcut: bool = True,
 ) -> wp.transform:
     """Body pose X_WB = X_WF X_FM X_BM⁻¹, skipping the inverse when X_BM = I."""
     X_WM = X_WF * X_FM
-    if is_identity_transform(X_BM):
+    if shortcut and is_identity_transform(X_BM):
         return X_WM
     return X_WM * wp.transform_inverse(X_BM)
 
@@ -279,24 +280,6 @@ def calc_mobilizer_velocity_and_bias_body_world(
         `(V_PBcm_W, A_PBcm_W)`. Also writes each s_i to `joint_S_s`.
     """
     R_FM = wp.transform_get_rotation(X_FM)
-
-    if joint_type == JointType.REVOLUTE and is_identity_transform(X_BM):
-        # `X_BM` is the identity, so the COM offset from Mo is `body_com`.
-        p_MoBcm_F = wp.quat_rotate(R_FM, body_com_child)
-        axis = joint_axis[qd_start]
-        q_WF = wp.transform_get_rotation(X_WF)
-        S_s = wp.spatial_vector(
-            wp.quat_rotate(q_WF, wp.cross(axis, p_MoBcm_F)),
-            wp.quat_rotate(q_WF, axis),
-        )
-        joint_S_s[qd_start] = S_s
-        qd = joint_qd[qd_start]
-        w_FM_F = axis * qd
-        A_PB_W = wp.spatial_vector(
-            wp.quat_rotate(q_WF, wp.cross(w_FM_F, wp.cross(w_FM_F, p_MoBcm_F))),
-            wp.vec3(),
-        )
-        return S_s * qd, A_PB_W
 
     # Offset from Mo to the child COM, expressed in F: `X_MB` maps body-frame
     # points into M and `R_FM` rotates the result into F.

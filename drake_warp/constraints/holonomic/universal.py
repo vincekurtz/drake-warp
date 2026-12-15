@@ -39,6 +39,7 @@ from drake_warp.constraints.holonomic.frames import (
 from drake_warp.constraints.pairs import BodyPairSlots
 from drake_warp.constraints.regularization import near_rigid_parameters
 from drake_warp.intake.field_readers import joint_is_universal
+from drake_warp.math.scalar import ScalarInput, scalar_value
 
 wp.set_module_options({"enable_backward": False})
 
@@ -77,12 +78,12 @@ class UniversalData:
     #   row.                                                           [kg·m²]
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=True)
 def _build_universal_rows(
     d: UniversalData,
     pairs: BodyPairSlots,
-    dt: wp.float32,
-    beta: wp.float32,
+    step_size: ScalarInput,
+    beta: ScalarInput,
     joint_X_p: wp.array[wp.transform],
     joint_X_c: wp.array[wp.transform],
     body_q: wp.array[wp.transform],
@@ -98,7 +99,8 @@ def _build_universal_rows(
     One thread per (env, universal). a₀ and a₁ are the joint's two
     `joint_axis` entries, normalized.
     """
-    parameters = near_rigid_parameters(dt, beta)
+    dt = scalar_value(step_size)
+    parameters = near_rigid_parameters(dt, scalar_value(beta))
     tau_d = parameters[0]
     eps = parameters[1]
     env, k = wp.tid()
@@ -168,7 +170,7 @@ def _build_universal_rows(
     seat_slot(env, d.slot_base + k, lbB, lbA, f, pairs)
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=True)
 def _eval_universal_quantities(
     active: wp.array[int],
     pairs: BodyPairSlots,

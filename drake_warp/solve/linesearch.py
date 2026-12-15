@@ -13,6 +13,7 @@ import warp as wp
 
 from drake_warp.constraints.pairs import BodyPairSlots
 from drake_warp.dynamics.stage import DynamicsResult, dynamics_row_dot
+from drake_warp.math.scalar import ScalarInput, scalar_value
 from drake_warp.solve.status import SolveStatus
 
 wp.set_module_options({"enable_backward": False})
@@ -97,7 +98,7 @@ def make_ls_momentum_coeffs(block_dim: int):
     """
     T = int(block_dim)
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def ls_momentum_coeffs(
         active: wp.array[int],
         dof_per_env: int,
@@ -142,7 +143,7 @@ def make_ls_momentum_coeffs(block_dim: int):
     return ls_momentum_coeffs
 
 
-@wp.kernel(module="unique")
+@wp.kernel(module="unique", enable_backward=False)
 def ls_commit(
     dof_per_env: int,
     newton_active: wp.array[int],
@@ -205,11 +206,11 @@ def make_ls_solve_tiled(
         s = wp.tile_sum(t)
         return wp.tile_extract(s, 0)
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def ls_solve_tiled(
         dof_per_env: int,
         pairs: BodyPairSlots,
-        dt: wp.float32,
+        step_size: ScalarInput,
         alpha_max: wp.float32,
         ls_tolerance: wp.float32,
         max_ls_iterations: int,
@@ -248,6 +249,7 @@ def make_ls_solve_tiled(
 
         Writes `alpha`, `ls_status` and `ls_iterations`.
         """
+        dt = scalar_value(step_size)
         env, tid = wp.tid()
 
         # Block-uniform: the whole block leaves together, so no tile op is

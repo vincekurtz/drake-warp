@@ -27,6 +27,7 @@ from drake_warp.intake.maps import (
     friction_supported_dofs,
     model_can_have_spring_terms,
 )
+from drake_warp.math.scalar import scalar_value
 
 wp.set_module_options({"enable_backward": False})
 
@@ -128,7 +129,7 @@ class JointSpring(DofConstraint):
                 return
             # Supported DOFs have a scalar coordinate.
             coord = ctx.dof_coord_index[dof]
-            d.K[env, i] = ctx.dt * k
+            d.K[env, i] = scalar_value(ctx.dt) * k
             d.b[env, i] = k * (ctx.joint_rest_q[coord] - ctx.joint_q[coord])
 
         return build

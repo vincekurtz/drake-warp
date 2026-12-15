@@ -31,8 +31,8 @@ class TestLiveDofGates(unittest.TestCase):
         constraints = DofConstraintSet([drives, limits], layout)
         ctx = DofBuildContext()
         ctx.dof_per_env = 1
-        ctx.dt = 0.005
-        ctx.beta = 0.1
+        ctx.dt.constant = 0.005
+        ctx.beta.constant = 0.1
         ctx.targets_present = 1
         ctx.mode_none = 0
         ctx.dof_coord_index = maps.dof_coord_index
@@ -68,13 +68,10 @@ class TestLiveDofGates(unittest.TestCase):
             model.joint_velocity_limit.fill_(1.0 if active else 1.0e6)
             drives.refresh_gates()
             limits.refresh_gates()
-            wp.launch(
-                constraints.build_kernel,
-                (1, 1),
-                inputs=[ctx, payload],
-                device="cpu",
-            )
-            self.assertEqual(int(drives.data.active.numpy()[0, 0]), int(active))
+            for kernel in (constraints.clear_kernel, constraints.build_kernel):
+                wp.launch(kernel, (1, 1), inputs=[ctx, payload], device="cpu")
+            # A zero-gain drive row stays active with zero coefficients.
+            self.assertEqual(drives.data.K.numpy()[0, 0] > 0.0, active)
             self.assertEqual(
                 int(limits.data.lower_active.numpy()[0, 0]), int(active)
             )

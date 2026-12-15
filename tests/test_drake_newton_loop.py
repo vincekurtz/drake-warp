@@ -2,7 +2,8 @@
 
 `update_active_conditional` is launched directly with hand-built per-env data so
 that each stop criterion (iteration cap, gradient norm, predicted decrease, step
-size and step floor) fires on its own env only, and the threshold follows the
+size, step floor, and convergence to precision at the floor) fires on its own
+env only, and the threshold follows the
 momentum scale max(‖D r‖, ‖D A v‖, ‖D j‖). Here j = Σ_c J_cᵀ γ_c is the total
 constraint impulse, so ∇ℓ = A v - r - j. The loop is then driven through
 `SolverDrake.step()`: a one-iteration cap on a contact-heavy stack leaves a
@@ -41,7 +42,14 @@ HALF = 0.02
 
 
 def _launch_update_active(
-    device, *, max_iterations, closing, tol, rows, return_status=False
+    device,
+    *,
+    max_iterations,
+    closing,
+    tol,
+    rows,
+    return_status=False,
+    require_stationarity=False,
 ):
     """Run `update_active_conditional` with one dict of inputs per env.
 
@@ -95,6 +103,7 @@ def _launch_update_active(
             N,
             int(max_iterations),
             int(closing),
+            require_stationarity,
             float(tol),
             d_scale,
             grad,
@@ -198,6 +207,19 @@ def test_each_stop_criterion_fires_in_isolation(test, device):
     np.testing.assert_array_equal(converged, [0, 1, 1, 1, 1, 0, 0, 0, 1, 0])
     test.assertEqual(count, 3)
 
+    # A differentiable solve can require stationarity even after a small
+    # decrement (row 3) or step (row 8). The gradient test still exits.
+    _, _, active, converged, _, _ = _launch_update_active(
+        device,
+        max_iterations=5,
+        closing=1,
+        tol=tol,
+        rows=[rows[2], rows[3], rows[8]],
+        require_stationarity=True,
+    )
+    np.testing.assert_array_equal(active, [0, 1, 1])
+    np.testing.assert_array_equal(converged, [1, 0, 0])
+
 
 def test_step_threshold_ignores_the_constraint_impulse(test, device):
     """A large constraint impulse alone does not pass a short step.
@@ -249,6 +271,61 @@ def test_step_floor_stagnates_only_below_the_tolerance(test, device):
     np.testing.assert_array_equal(converged, [0, 1])
     np.testing.assert_array_equal(status, [-3, 0])
     test.assertEqual(count, 0)
+
+
+def test_floor_step_after_a_small_decrement_converges_to_precision(
+    test, device
+):
+    """With stationarity required, a floor-sized step can still converge.
+
+    It converges to precision only along a Newton direction whose decrement
+    was within θ²: the step leaves v at the iterate that decrement describes.
+    `tol = 1e-2` gives θ = 1e-2 (√3 + √2) on the default row, so θ² ≈ 1e-3,
+    and the floor is about 1.35e-6.
+    """
+    ulp = float(np.finfo(np.float32).eps)
+    floor_step = (4.0 * ulp) ** 2
+    rows = [
+        _row(step_norm_sq=floor_step, dell0=-1.0e-6),  # 0: precision
+        _row(step_norm_sq=floor_step, dell0=-1.0),  # 1: decrement too large
+        _row(
+            step_norm_sq=floor_step, dell0=-1.0e-6, direction_kind=0
+        ),  # 2: diagonal fallback has no decrement
+        _row(step_norm_sq=1.0e-4, dell0=-1.0e-6),  # 3: above the floor
+    ]
+    _, _, active, converged, _, count, status = _launch_update_active(
+        device,
+        max_iterations=5,
+        closing=1,
+        tol=1.0e-2,
+        rows=rows,
+        return_status=True,
+        require_stationarity=True,
+    )
+    np.testing.assert_array_equal(active, [0, 0, 0, 1])
+    np.testing.assert_array_equal(converged, [1, 0, 0, 0])
+    np.testing.assert_array_equal(
+        status,
+        [
+            SolveStatus.CONVERGED_TO_PRECISION,
+            SolveStatus.STAGNATION,
+            SolveStatus.STAGNATION,
+            SolveStatus.CONVERGED,
+        ],
+    )
+    test.assertEqual(count, 1)
+
+    # Without the requirement, test 2 converges row 0 before the floor.
+    _, _, _, converged, _, _, status = _launch_update_active(
+        device,
+        max_iterations=5,
+        closing=1,
+        tol=1.0e-2,
+        rows=rows[:1],
+        return_status=True,
+    )
+    np.testing.assert_array_equal(converged, [1])
+    np.testing.assert_array_equal(status, [SolveStatus.CONVERGED])
 
 
 def test_decrease_and_step_criteria_wait_for_a_first_iteration(test, device):
@@ -665,6 +742,12 @@ add_function_test(
     TestDrakeNewtonLoop,
     "test_step_floor_stagnates_only_below_the_tolerance",
     test_step_floor_stagnates_only_below_the_tolerance,
+    devices=devices,
+)
+add_function_test(
+    TestDrakeNewtonLoop,
+    "test_floor_step_after_a_small_decrement_converges_to_precision",
+    test_floor_step_after_a_small_decrement_converges_to_precision,
     devices=devices,
 )
 add_function_test(

@@ -22,6 +22,7 @@ from drake_warp.intake.maps import (
     refresh_kinematic_body_maps,
 )
 from drake_warp.intake.support import check_supported_topology
+from drake_warp.math.scalar import scalar_input
 
 wp.set_module_options({"enable_backward": False})
 
@@ -87,6 +88,8 @@ def has_identity_jacobian(dyn: DynamicsResult, body: int) -> bool:
     joint's velocities are expressed in F, so J_B = blockdiag(R_WF, R_WF);
     the anchor translation does not enter.
     """
+    if not dyn.body_free_joint:
+        return False
     joint = dyn.body_free_joint[body]
     if joint < 0:
         return False
@@ -239,6 +242,18 @@ class Dynamics:
         # no root moves.
         self.prescribed = PrescribedRootMotion(model)
         self.body_velocity_offset = self.prescribed.body_offset
+        # A recorded step's V_WBcm_W from forward kinematics, before the
+        # prescribed offset is added [m/s; rad/s], [body_count]. Allocated
+        # only when a root can be prescribed.
+        self.fk_body_velocity = (
+            wp.empty(
+                self.layout.body_count,
+                dtype=wp.spatial_vector,
+                device=self.device,
+            )
+            if self.prescribed.active
+            else None
+        )
 
         # Lagged body spatial velocities V_WBcm_W_n = J v_n plus the
         # prescribed root offset, about the COM in W [m/s; rad/s],
@@ -288,7 +303,7 @@ class Dynamics:
                 self.model.joint_damping,
                 self.free_motion.dof_off_tree,
                 self.free_motion.dof_kinematic,
-                float(dt),
+                scalar_input(dt),
                 self.dof_diagonal,
             ],
             device=self.device,
@@ -315,14 +330,24 @@ class Dynamics:
             device=self.device,
         )
 
-    def add_prescribed_velocity(self, body_qd: wp.array) -> None:
-        """Add the prescribed root velocity to `body_qd` (V_WBcm_W) in place."""
+    def add_prescribed_velocity(self, body_qd: wp.array, out=None) -> None:
+        """Write `body_qd` (V_WBcm_W) plus the prescribed root velocity.
+
+        Args:
+            body_qd: Body velocities from forward kinematics, [B].
+            out: Destination, [B]; `None` adds in place. Ignored without a
+                prescribed root.
+        """
         if not self.prescribed.active:
             return
         wp.launch(
             add_spatial,
             dim=self.layout.body_count,
-            inputs=[body_qd, self.body_velocity_offset, body_qd],
+            inputs=[
+                body_qd,
+                self.body_velocity_offset,
+                body_qd if out is None else out,
+            ],
             device=self.device,
         )
 
@@ -331,6 +356,21 @@ class Dynamics:
     ) -> None:
         """Clear the `joint_X_p` history; see `PrescribedRootMotion.reset`."""
         self.prescribed.reset(world_mask)
+
+    def recording_workspace(self, trace, *, reactions, jacobian):
+        """Borrow fixed DOF maps and version the free-motion workspace."""
+        trace.borrow(
+            self.dof_m_row_start,
+            self.dof_block_start,
+            self.dof_block_rows,
+            self.body_free_joint,
+            self.velocity_src_row_start,
+            self.velocity_cols,
+            self.velocity_col_stride,
+        )
+        return self.free_motion.recording_workspace(
+            trace, reactions=reactions, jacobian=jacobian
+        )
 
     def refresh_kinematic_bodies(self) -> None:
         """Re-derive, in place, everything that depends on KINEMATIC flags.
@@ -351,7 +391,7 @@ class Dynamics:
         """
         self.free_motion.assemble_jacobian(body_active=body_active)
 
-    def result(self) -> DynamicsResult:
+    def result(self, *, differentiate_anchor=False) -> DynamicsResult:
         """This step's dynamics as a `DynamicsResult` struct.
 
         Built fresh on each call, since `free_motion.J` may be reallocated
@@ -369,7 +409,12 @@ class Dynamics:
         d.body_local_dof_start = self.body_local_dof_start
         d.body_cols = self.body_cols
         d.body_col_stride = self.body_col_stride
-        d.body_free_joint = self.body_free_joint
+        # J = I at an aligned free root, but dJ/dX_WF is nonzero there.
+        d.body_free_joint = (
+            wp.array(dtype=int)
+            if differentiate_anchor
+            else self.body_free_joint
+        )
         d.joint_X_p = self.model.joint_X_p
         d.velocity_src_row_start = self.velocity_src_row_start
         d.velocity_cols = self.velocity_cols

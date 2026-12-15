@@ -122,6 +122,17 @@ def shape_value_or_default(
 
 
 @wp.func
+def _series_pair(a: float, b: float, multiplier: float) -> float:
+    """Scaled ab/(a+b) for nonnegative inputs, including equal materials."""
+    lo, hi = a, b
+    if a > b:
+        lo, hi = b, a
+    if hi == 0.0:
+        return 0.0
+    return lo * (multiplier / (1.0 + lo / hi))
+
+
+@wp.func
 def point_material_pair(k0: float, k1: float, d0: float, d1: float) -> wp.vec3:
     """Combine two shapes' point-contact materials as springs in series.
 
@@ -136,7 +147,7 @@ def point_material_pair(k0: float, k1: float, d0: float, d1: float) -> wp.vec3:
     b = k1 / scale
     w0 = a / (a + b)
     w1 = b / (a + b)
-    k = wp.min(k0, k1) / (1.0 + wp.min(k0, k1) / scale)
+    k = _series_pair(k0, k1, 1.0)
     return wp.vec3(k, w1 * d0 + w0 * d1, w0)
 
 
@@ -150,7 +161,9 @@ def _shape_mu_numpy(model) -> np.ndarray:
     return np.asarray(arr.numpy(), dtype=np.float32).reshape(-1)
 
 
-def infer_contact_mu_fallback(model, default: float) -> float:
+def infer_contact_mu_fallback(
+    model, default: float | wp.array
+) -> float | wp.array:
     """Friction coefficient for a contact whose shape has no material.
 
     Args:
@@ -164,7 +177,7 @@ def infer_contact_mu_fallback(model, default: float) -> float:
     mu_np = _shape_mu_numpy(model)
     positive = mu_np[mu_np > 0.0]
     if positive.size == 0:
-        return float(default)
+        return default
     return float(np.min(positive))
 
 
@@ -206,11 +219,7 @@ def _combine_mu(mu0: wp.float32, mu1: wp.float32) -> wp.float32:
     `CalcContactFrictionFromSurfaceProperties`. Newton's MuJoCo solver takes
     the maximum instead, so the two solvers differ for unequal coefficients.
     """
-    lo = wp.min(mu0, mu1)
-    hi = wp.max(mu0, mu1)
-    if hi == 0.0:
-        return 0.0
-    return lo * (2.0 / (1.0 + lo / hi))
+    return _series_pair(mu0, mu1, 2.0)
 
 
 @wp.func

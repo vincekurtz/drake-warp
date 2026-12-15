@@ -36,6 +36,8 @@ from drake_warp.constraints.contact.patches.table import (
 from drake_warp.constraints.pairs import BodyPairSlots
 from drake_warp.intake.field_readers import rigid_contacts_per_world
 from drake_warp.math.arrays import zero_many
+from drake_warp.math.scalar import scalar_input
+from drake_warp.math.tape import recording
 from drake_warp.params import DrakeParams
 
 wp.set_module_options({"enable_backward": False})
@@ -284,7 +286,7 @@ class ContactConstraint(BodyPairConstraint):
         d.slot_base = int(self.slot_base)
         d.num_patches = int(self.num_patches)
         d.bodies_per_env = int(self.bodies_per_env)
-        d.stiction_tolerance = wp.float32(
+        d.stiction_tolerance = scalar_input(
             self.config.contact_stiction_tolerance
         )
         d.patch_pair_start = self.patch_pair_start
@@ -570,10 +572,10 @@ class ContactConstraint(BodyPairConstraint):
                 self.contact_shape_ke,
                 self.contact_shape_dissipation,
                 self.contact_shape_mu_dynamic,
-                wp.float32(self.config.contact_mu_dynamic_ratio),
-                float(self.resolved_friction),
-                wp.float32(self.config.contact_stiffness),
-                wp.float32(self.config.contact_dissipation),
+                scalar_input(self.config.contact_mu_dynamic_ratio),
+                scalar_input(self.resolved_friction),
+                scalar_input(self.config.contact_stiffness),
+                scalar_input(self.config.contact_dissipation),
                 self.pair_patch,
                 self.pair_p_BcmC_W,
                 self.pair_nhat_AB_W,
@@ -592,7 +594,7 @@ class ContactConstraint(BodyPairConstraint):
             drake_finalize_patches,
             dim=(self.num_envs, max(self.num_slots, 1)),
             inputs=[
-                float(self.config.contact_sigma),
+                scalar_input(self.config.contact_sigma),
                 self.slots,
                 self.patch_pair_count_eff,
                 body_q,
@@ -607,7 +609,7 @@ class ContactConstraint(BodyPairConstraint):
             drake_finalize_pairs,
             dim=(self.num_envs, self.max_rigid_contacts),
             inputs=[
-                float(self.config.contact_stiction_tolerance),
+                scalar_input(self.config.contact_stiction_tolerance),
                 self.slots,
                 self.env_pair_total,
                 self.pair_patch,
@@ -623,6 +625,56 @@ class ContactConstraint(BodyPairConstraint):
             ],
             device=self.device,
         )
+        self._limit_snapshots(
+            rigid_contact_count,
+            scatter_dim,
+            (
+                rigid_contact_shape0,
+                rigid_contact_shape1,
+                point0,
+                point1,
+                normal,
+                margin0,
+                margin1,
+                stiffness,
+                dissipation,
+            ),
+        )
+
+    def _limit_snapshots(
+        self, rigid_contact_count, scatter_dim, contact_arrays
+    ):
+        """Declare the live extents of this step's contact arrays.
+
+        A recorded step snapshots the arrays its reverse kernels read. Those
+        kernels read each env's pair arrays below `env_pair_total`, Newton's
+        contact arrays below `rigid_contact_count`, and the sort arrays below
+        `scatter_dim`, so only those prefixes are copied.
+        """
+        trace = recording()
+        if trace is None:
+            return
+        d = self.data
+        for a in (
+            d.pair_patch,
+            d.pair_source_contact,
+            d.pair_p_BcmC_W,
+            d.pair_nhat_AB_W,
+            d.pair_stiffness,
+            d.pair_fe0,
+            d.pair_fn0,
+            d.pair_dissipation,
+            d.pair_mu,
+            d.pair_mu_dynamic,
+            d.pair_mu_net,
+            d.pair_phi0,
+            self.pair_gamma_W,
+        ):
+            trace.limit_snapshot(a, counts=self.env_pair_total, per_row=True)
+        for a in contact_arrays:
+            trace.limit_snapshot(a, counts=rigid_contact_count)
+        for a in (self.pair_sort_keys, self.pair_sort_values):
+            trace.limit_snapshot(a, length=scatter_dim)
 
     # -- Per-iteration contract -------------------------------------------
 
@@ -641,7 +693,7 @@ class ContactConstraint(BodyPairConstraint):
                 active,
                 self.slots,
                 self.data,
-                float(dt),
+                scalar_input(dt),
                 pools.V_WBcm_W,
                 pools.cost,
                 pools.Gamma_BBcm_W,

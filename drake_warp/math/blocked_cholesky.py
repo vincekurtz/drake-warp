@@ -46,7 +46,7 @@ def _create_single_tile_cholesky_factor_solve_masked(n: int, dtype=wp.float32):
     already be identity; the kernel does not mask by active size.
     """
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", enable_backward=False)
     def single_tile_cholesky_factor_solve_masked(
         A: wp.array3d[dtype],
         L: wp.array3d[dtype],
@@ -70,6 +70,86 @@ def _create_single_tile_cholesky_factor_solve_masked(n: int, dtype=wp.float32):
 
 
 @cache
+def _make_substitution(block_size, dtype):
+    @wp.func
+    def substitute(
+        L_env: wp.array2d[dtype],
+        b_env: wp.array2d[dtype],
+        x_env: wp.array2d[dtype],
+        y_env: wp.array2d[dtype],
+        n: int,
+    ):
+        # Forward substitution: L y = b.
+        for i in range(0, n, block_size):
+            rhs_tile = wp.tile_load(b_env, shape=(block_size, 1), offset=(i, 0))
+
+            if i > 0:
+                for j in range(0, i, block_size):
+                    L_block = wp.tile_load(
+                        L_env, shape=(block_size, block_size), offset=(i, j)
+                    )
+                    y_block = wp.tile_load(
+                        y_env, shape=(block_size, 1), offset=(j, 0)
+                    )
+                    wp.tile_matmul(L_block, y_block, rhs_tile, alpha=-1.0)
+
+            L_tile = wp.tile_load(
+                L_env, shape=(block_size, block_size), offset=(i, i)
+            )
+            wp.tile_lower_solve_inplace(L_tile, rhs_tile)
+            wp.tile_store(y_env, rhs_tile, offset=(i, 0))
+
+        # Back substitution: L^T x = y.
+        for i in range(n - block_size, -1, -block_size):
+            rhs_tile = wp.tile_load(y_env, shape=(block_size, 1), offset=(i, 0))
+
+            if i + block_size < n:
+                for j in range(i + block_size, n, block_size):
+                    L_tile = wp.tile_load(
+                        L_env, shape=(block_size, block_size), offset=(j, i)
+                    )
+                    L_T_tile = wp.tile_transpose(L_tile)
+                    x_tile = wp.tile_load(
+                        x_env, shape=(block_size, 1), offset=(j, 0)
+                    )
+                    wp.tile_matmul(L_T_tile, x_tile, rhs_tile, alpha=-1.0)
+
+            L_tile = wp.tile_load(
+                L_env, shape=(block_size, block_size), offset=(i, i)
+            )
+            wp.tile_upper_solve_inplace(wp.tile_transpose(L_tile), rhs_tile)
+            wp.tile_store(x_env, rhs_tile, offset=(i, 0))
+
+    return substitute
+
+
+@cache
+def _make_factored_solve(block_size, n, dtype):
+    substitute = _make_substitution(block_size, dtype)
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def solve(
+        L: wp.array3d[dtype],
+        rhs: wp.array3d[dtype],
+        x: wp.array3d[dtype],
+        y: wp.array3d[dtype],
+        active: wp.array[int],
+    ):
+        env, _lane = wp.tid()
+        if active[env]:
+            if wp.static(n == block_size):
+                factor = wp.tile_load(L[env], shape=(n, n))
+                b = wp.tile_load(rhs[env], shape=(n, 1))
+                wp.tile_lower_solve_inplace(factor, b)
+                wp.tile_upper_solve_inplace(wp.tile_transpose(factor), b)
+                wp.tile_store(x[env], b)
+            else:
+                substitute(L[env], rhs[env], x[env], y[env], n)
+
+    return solve
+
+
+@cache
 def _create_blocked_cholesky_factor_solve_kernel_batched_masked(
     block_size: int, dtype=wp.float32
 ):
@@ -79,7 +159,9 @@ def _create_blocked_cholesky_factor_solve_kernel_batched_masked(
     batched, masked, and fused into one launch.
     """
 
-    @wp.kernel(module="unique")
+    substitute = _make_substitution(block_size, dtype)
+
+    @wp.kernel(module="unique", enable_backward=False)
     def blocked_cholesky_factor_solve_batched_masked(
         A: wp.array3d[dtype],
         L: wp.array3d[dtype],
@@ -196,46 +278,7 @@ def _create_blocked_cholesky_factor_solve_kernel_batched_masked(
                 sol_tile = wp.tile_transpose(t)
                 wp.tile_store(L_env, sol_tile, offset=(i, k))
 
-        # Forward substitution: L y = b.
-        for i in range(0, n, block_size):
-            rhs_tile = wp.tile_load(b_env, shape=(block_size, 1), offset=(i, 0))
-
-            if i > 0:
-                for j in range(0, i, block_size):
-                    L_block = wp.tile_load(
-                        L_env, shape=(block_size, block_size), offset=(i, j)
-                    )
-                    y_block = wp.tile_load(
-                        y_env, shape=(block_size, 1), offset=(j, 0)
-                    )
-                    wp.tile_matmul(L_block, y_block, rhs_tile, alpha=-1.0)
-
-            L_tile = wp.tile_load(
-                L_env, shape=(block_size, block_size), offset=(i, i)
-            )
-            wp.tile_lower_solve_inplace(L_tile, rhs_tile)
-            wp.tile_store(y_env, rhs_tile, offset=(i, 0))
-
-        # Back substitution: L^T x = y.
-        for i in range(n - block_size, -1, -block_size):
-            rhs_tile = wp.tile_load(y_env, shape=(block_size, 1), offset=(i, 0))
-
-            if i + block_size < n:
-                for j in range(i + block_size, n, block_size):
-                    L_tile = wp.tile_load(
-                        L_env, shape=(block_size, block_size), offset=(j, i)
-                    )
-                    L_T_tile = wp.tile_transpose(L_tile)
-                    x_tile = wp.tile_load(
-                        x_env, shape=(block_size, 1), offset=(j, 0)
-                    )
-                    wp.tile_matmul(L_T_tile, x_tile, rhs_tile, alpha=-1.0)
-
-            L_tile = wp.tile_load(
-                L_env, shape=(block_size, block_size), offset=(i, i)
-            )
-            wp.tile_upper_solve_inplace(wp.tile_transpose(L_tile), rhs_tile)
-            wp.tile_store(x_env, rhs_tile, offset=(i, 0))
+        substitute(L_env, b_env, x_env, y_env, n)
 
     return blocked_cholesky_factor_solve_batched_masked
 
@@ -306,6 +349,19 @@ class BlockCholeskySolverBatched:
             shape=(self.batch_size, self.max_num_equations, 1),
             dtype=self.dtype,
             device=self.device,
+        )
+
+    def solve_factored_masked(self, rhs, result, env_active):
+        """Solve L Lᵀ x = b for a new padded RHS using the retained factor."""
+        kernel = _make_factored_solve(
+            self.block_size, self.max_num_equations, self.dtype
+        )
+        wp.launch_tiled(
+            kernel,
+            dim=self.batch_size,
+            inputs=[self.L, rhs, result, self.y, env_active],
+            device=self.device,
+            block_dim=self.num_threads_per_block,
         )
 
     def factorize_and_solve_masked(

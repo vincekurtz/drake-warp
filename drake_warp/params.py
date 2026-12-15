@@ -3,6 +3,19 @@ from ctypes import c_float
 from dataclasses import dataclass
 from numbers import Integral, Real
 
+import warp as wp
+
+PHYSICAL_PARAMETERS = (
+    "contact_stiffness",
+    "contact_dissipation",
+    "contact_stiction_tolerance",
+    "contact_mu_dynamic_ratio",
+    "contact_friction_fallback",
+    "beta",
+    "contact_sigma",
+    "joint_friction_sigma",
+)
+
 
 def require_finite_float32(value: Real, name: str) -> None:
     """Reject a scalar that becomes nonfinite or zero in float32.
@@ -36,7 +49,10 @@ class DrakeParams:
     """Solver parameters for the :class:`SolverDrake` physics engine.
 
     Real-valued settings must be finite in float32 and must not round from a
-    nonzero value to zero.
+    nonzero value to zero. Contact-law and constraint regularization fields
+    also accept a float32 Warp array of shape (1,) on the model device.
+    The solver reads its live value. In-place edits must preserve the field's
+    documented range.
     """
 
     # ---- Contact law ---------------------------------------------------
@@ -51,27 +67,27 @@ class DrakeParams:
     and is never read.
     """
 
-    contact_stiffness: float = 1.0e5
+    contact_stiffness: float | wp.array = 1.0e5
     """Default point-contact stiffness k_s [N/m].
 
     Higher values reduce penetration but make the problem stiffer and
     potentially harder to solve.
     """
 
-    contact_dissipation: float = 10.0
+    contact_dissipation: float | wp.array = 10.0
     """Default Hunt-Crossley dissipation d [s/m].
 
     Increasing dissipation reduces rebound.
     """
 
-    contact_stiction_tolerance: float = 1.0e-4
+    contact_stiction_tolerance: float | wp.array = 1.0e-4
     """Stiction velocity v_s [m/s] of regularized friction.
 
     Tangential slip below about v_s is treated as stiction, so bodies in
     stiction creep relative to each other at up to about v_s.
     """
 
-    contact_mu_dynamic_ratio: float = 1.0
+    contact_mu_dynamic_ratio: float | wp.array = 1.0
     """Default ratio μ_d / μ_s [-] of dynamic to static friction, in (0, 1].
 
     The static coefficient μ_s is the model's `shape_material_mu`. The
@@ -79,12 +95,12 @@ class DrakeParams:
     attributes may override it.
     """
 
-    contact_friction_fallback: float = 0.1
+    contact_friction_fallback: float | wp.array = 0.1
     """Friction coefficient μ [-] for a contact without a material."""
 
     # ---- Constraint regularization -------------------------------------
 
-    beta: float = 0.1
+    beta: float | wp.array = 0.1
     """Near-rigid stabilization β [-]; must be positive.
 
     Limits, mimic couplers and loop closures use the relaxation time
@@ -92,7 +108,7 @@ class DrakeParams:
     worsen the conditioning of the Hessian.
     """
 
-    contact_sigma: float = 1.0e-3
+    contact_sigma: float | wp.array = 1.0e-3
     """Contact friction regularization σ [-]; must be positive.
 
     Friction is regularized by R_t = σ·w, where w approximates the contact's
@@ -100,7 +116,7 @@ class DrakeParams:
     of more sliding during heavy impacts.
     """
 
-    joint_friction_sigma: float = 1.0e-3
+    joint_friction_sigma: float | wp.array = 1.0e-3
     """Joint friction regularization σ [-]; must be positive.
 
     The regularization is R = σ/A_ii. Larger values increase creep in stiction.
@@ -120,6 +136,23 @@ class DrakeParams:
 
     newton_tolerance: float = 1e-5
     """Relative Newton convergence tolerance ε [-]."""
+
+    require_stationarity: bool = False
+    """Converge only on the scaled gradient criterion ‖D ∇ℓ‖ ≤ θ.
+
+    Without it, a small Newton decrement or step can also end the solve.
+    Backward then differentiates the accepted velocity as if it were
+    stationary. A recorded step factors S H S + ε_H I at the accepted
+    velocity after its Newton loop, and backward solves once with that
+    factor, with no residual check, refinement, or refactoring.
+
+    With it, backward also checks ‖D ∇ℓ‖ ≤ θ, reporting
+    `GradientStatus.EXCESSIVE_RESIDUAL` where it fails, and solves with the
+    exact Hessian at the accepted velocity, refining or refactoring as
+    needed. A step that reaches the float32 floor after a passing Newton
+    decrement still converges, as `SolveStatus.CONVERGED_TO_PRECISION`, and
+    is differentiated.
+    """
 
     # ---- Exact line search ------------------------------------------------
 
@@ -147,6 +180,8 @@ class DrakeParams:
     """Per-world rigid-contact budget [-]; `None` sizes it from the model."""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.require_stationarity, bool):
+            raise ValueError("require_stationarity must be a bool.")
         if not isinstance(self.use_shape_materials, bool):
             raise ValueError("use_shape_materials must be a bool.")
         positive_fields = (
@@ -170,16 +205,19 @@ class DrakeParams:
             "contact_mu_dynamic_ratio",
         ):
             value = getattr(self, name)
+            if name in PHYSICAL_PARAMETERS and isinstance(value, wp.array):
+                if value.shape != (1,) or value.dtype != wp.float32:
+                    raise ValueError(
+                        f"{name} requires a float32 array of shape (1,)."
+                    )
+                value = float(value.numpy()[0])
             require_finite_float32(value, name)
             if name in positive_fields and value <= 0.0:
                 raise ValueError(f"{name} must be positive, got {value!r}.")
             if name in nonnegative_fields and value < 0.0:
                 raise ValueError(f"{name} must be non-negative, got {value!r}.")
-        if not 0.0 < self.contact_mu_dynamic_ratio <= 1.0:
-            raise ValueError(
-                "contact_mu_dynamic_ratio must be in (0, 1], got "
-                f"{self.contact_mu_dynamic_ratio!r}."
-            )
+            if name == "contact_mu_dynamic_ratio" and not 0.0 < value <= 1.0:
+                raise ValueError(f"{name} must be in (0, 1], got {value!r}.")
 
         for name in (
             "newton_max_iterations",

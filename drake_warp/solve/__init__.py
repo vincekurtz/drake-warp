@@ -43,6 +43,13 @@ step-size bound max(1, α) ‖D⁻¹ Δv‖ ≤ θ_Δ for any descent direction.
 Here 𝟙 is a velocity of 1 m/s or 1 rad/s on each DOF, giving
 ‖D⁻¹ 𝟙‖ = sqrt(Σᵢ A_ii). This term sets an absolute velocity scale near
 rest. The step-size bound uses only the relative momentum scale m.
+With `require_stationarity=True`,
+only the scaled gradient criterion declares convergence, except at the
+float32 floor. A step ‖D⁻¹ α Δv‖ ≤ 8·eps32·m has reached float32 resolution,
+where rounding can keep the gradient criterion out of reach. If it followed
+a Newton direction whose decrement passed, the line search lowered ℓ from an
+iterate within θ of the minimizer in the H norm, so the solve converges to
+precision (`SolveStatus.CONVERGED_TO_PRECISION`).
 """
 
 from drake_warp.solve.loop import DrakeConvexSolve, DrakeSolveResult
