@@ -49,8 +49,8 @@ def make_model(worlds):
         hz=HALF[2],
         color=(1.0, 0.42, 0.08),
         custom_attributes={
-            "drake:hydroelastic_modulus": 1.0e5,
-            "drake:contact_dissipation": 0.2,
+            "drake:hydroelastic_modulus": 1.0e6,
+            "drake:contact_dissipation": 0.1,
         },
     )
     world.add_ground_plane()
